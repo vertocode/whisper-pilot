@@ -222,6 +222,14 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var actionKind: ChatMessageAction? = nil
 }
 
+/// The two counters the overlay header shows while listening. Only the header's
+/// readout observes this object.
+@MainActor
+final class ActivityCounters: ObservableObject {
+    @Published var audioFrameCount: Int = 0
+    @Published var transcriptCount: Int = 0
+}
+
 @MainActor
 final class OverlayState: ObservableObject {
     @Published var status: OverlayStatus = .idle {
@@ -243,8 +251,19 @@ final class OverlayState: ObservableObject {
     @Published var messages: [ChatMessage] = []
     private let maxMessages = 600
 
-    @Published var audioFrameCount: Int = 0
-    @Published var transcriptCount: Int = 0
+    /// Header readout counters. They live in their own observable so a change redraws
+    /// only the small text that shows them, not the whole overlay: `audioFrameCount`
+    /// moves every 2 s and `transcriptCount` on every transcript publish, and as
+    /// `@Published` members of this object each one redrew everything.
+    let counters = ActivityCounters()
+    var audioFrameCount: Int {
+        get { counters.audioFrameCount }
+        set { counters.audioFrameCount = newValue }
+    }
+    var transcriptCount: Int {
+        get { counters.transcriptCount }
+        set { counters.transcriptCount = newValue }
+    }
     /// Per-channel frame counters. Lets the no-frames watchdog tell the user
     /// *which* side of the pipeline is silent — e.g., "mic is delivering audio
     /// but ProcessTap hasn't produced a single system frame", which is the

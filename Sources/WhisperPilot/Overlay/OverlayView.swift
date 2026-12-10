@@ -226,10 +226,7 @@ struct OverlayView: View {
                     // Diagnostic counters are noise in compact layouts where every
                     // vertical point counts — drop the subtitle line entirely.
                     if state.status.isActive && !compact {
-                        Text("\(state.audioFrameCount) audio · \(state.transcriptCount) transcripts")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.tertiary)
-                            .monospacedDigit()
+                        ActivityCountersReadout(counters: state.counters)
                     }
                 }
             }
@@ -1781,6 +1778,19 @@ private struct LogRow: View {
         f.dateFormat = "HH:mm:ss"
         return f
     }()
+}
+
+/// Observes the counters itself so their updates redraw this one line instead of
+/// the whole overlay.
+private struct ActivityCountersReadout: View {
+    @ObservedObject var counters: ActivityCounters
+
+    var body: some View {
+        Text("\(counters.audioFrameCount) audio · \(counters.transcriptCount) transcripts")
+            .font(.system(size: 9))
+            .foregroundStyle(.tertiary)
+            .monospacedDigit()
+    }
 }
 
 private struct TypingIndicator: View {
