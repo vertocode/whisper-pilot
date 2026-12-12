@@ -15,8 +15,8 @@
 # or right-click the app and pick "Open" the first time.
 
 cask "whisper-pilot" do
-  version "0.1.40"
-  sha256 "580604879c9f51dea6e5b1fe405749dba63450d67fb0db8f1b8e6cfd7a804927"
+  version "0.1.41"
+  sha256 "e6614f34e093b9a12187e2e73a9984d028403f4423d603779902c72ff004d827"
 
   url "https://github.com/vertocode/whisper-pilot/releases/download/v#{version}/WhisperPilot-#{version}.dmg",
       verified: "github.com/vertocode/whisper-pilot/"
