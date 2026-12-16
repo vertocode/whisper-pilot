@@ -1,0 +1,340 @@
+import AVFoundation
+import Foundation
+
+/// The one transcriber object the audio pipeline holds for a whole session. It
+/// forwards everything to the engine that is currently active, and lets the
+/// coordinator swap that engine mid-session — the overlay's PT | EN selector —
+/// without stopping audio capture or the session.
+///
+/// Why a forwarder instead of swapping `AppCoordinator.transcriber`: the
+/// pipeline's detached audio consumer captures the transcriber once at session
+/// start and the transcript consumer iterates one `transcripts` stream. Both
+/// must keep working across a switch, so the object they hold stays the same and
+/// only what is behind it changes.
+///
+/// A switch, in order (see `switchEngine`):
+/// 1. Hold: incoming audio for both channels is kept here, in order, instead of
+///    reaching any engine (bounded per channel; the oldest is dropped past it).
+/// 2. Retire: the old engine's open lines are flushed as finals, then it is
+///    stopped and the switch waits for it to release its model. Its relay stays
+///    live during that drain so its last words still reach the transcript; after
+///    it, a generation bump makes anything late from it be ignored.
+/// 3. Build the new engine. Only now does a new model load — two are never
+///    resident at once.
+/// 4. Install: replay the held audio in order, then forward live again.
+/// If the new engine can't start, the previous language's engine is rebuilt the
+/// same way so the session keeps transcribing.
+final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
+    enum SwitchOutcome: Sendable {
+        /// Now transcribing in the requested locale.
+        case switched
+        /// The engine was already on that locale; nothing happened.
+        case unchanged
+        /// The new engine failed; the previous locale's engine is back.
+        case restoredPrevious(String)
+        /// Neither engine could start. The router holds no engine; stop the session.
+        case failed(String)
+        /// The router was stopped during the switch; everything built was released.
+        case cancelled
+    }
+
+    let transcripts: AsyncStream<TranscriptUpdate>
+    private let continuation: AsyncStream<TranscriptUpdate>.Continuation
+
+    /// Default cap on audio held per channel while engines swap. A model load
+    /// from the local cache takes a few seconds; 30 s leaves a wide margin and
+    /// costs at most ~2 MB per channel at 16 kHz mono Float32.
+    static let defaultMaxHeldSecondsPerChannel: Double = 30
+    /// Longest a switch waits for the old engine to free its model.
+    static let releaseTimeout: Duration = .seconds(6)
+
+    private struct HeldBuffer {
+        let buffer: AVAudioPCMBuffer
+        let channel: AudioChannel
+        let seconds: Double
+    }
+
+    private let lock = NSLock()
+    private let maxHeldSecondsPerChannel: Double
+    private let enabledChannelsValue: Set<AudioChannel>
+    private var active: TranscriptionProvider?
+    private var activeLocale: String
+    /// Bumped whenever an engine is installed or retired. Each relay carries the
+    /// generation it was started for and stops forwarding once that is stale.
+    private var generation = 0
+    private var relayTask: Task<Void, Never>?
+    private var isHolding = false
+    private var held: [HeldBuffer] = []
+    private var heldSeconds: [AudioChannel: Double] = [:]
+    private var droppedWhileHolding = 0
+    private var stopped = false
+
+    /// `engine` must already be started (the coordinator starts it so a failure
+    /// surfaces before capture begins) with exactly `enabledChannels`.
+    init(
+        engine: TranscriptionProvider,
+        localeIdentifier: String,
+        enabledChannels: Set<AudioChannel>,
+        maxHeldSecondsPerChannel: Double = RoutedTranscriber.defaultMaxHeldSecondsPerChannel
+    ) {
+        var captured: AsyncStream<TranscriptUpdate>.Continuation!
+        self.transcripts = AsyncStream(bufferingPolicy: .bufferingNewest(256)) { c in captured = c }
+        self.continuation = captured
+        self.activeLocale = localeIdentifier
+        self.enabledChannelsValue = enabledChannels
+        self.maxHeldSecondsPerChannel = maxHeldSecondsPerChannel
+        self.active = engine
+        generation = 1
+        relayTask = Self.makeRelay(for: engine, generation: 1, router: self)
+    }
+
+    // MARK: - State
+
+    /// Locale of the engine that is (or was last) installed.
+    var localeIdentifier: String { lock.withLock { activeLocale } }
+    var enabledChannels: Set<AudioChannel> { enabledChannelsValue }
+    var isStopped: Bool { lock.withLock { stopped } }
+    var isSwitching: Bool { lock.withLock { isHolding } }
+
+    // MARK: - TranscriptionProvider
+
+    /// The inner engine is started before it is handed over, so there is nothing
+    /// to start here.
+    func start(enabledChannels: Set<AudioChannel>) async throws {}
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        let engine = active
+        active = nil
+        isHolding = false
+        held.removeAll()
+        heldSeconds.removeAll()
+        generation += 1
+        let relay = relayTask
+        relayTask = nil
+        lock.unlock()
+        relay?.cancel()
+        engine?.stop()
+        continuation.finish()
+    }
+
+    func stopAndWaitForRelease(timeout: Duration) async {
+        lock.lock()
+        let engine = active
+        active = nil
+        lock.unlock()
+        // `stop()` below finds no engine and only tears the router down; the
+        // engine itself is stopped here so its release can be awaited.
+        stop()
+        await engine?.stopAndWaitForRelease(timeout: timeout)
+    }
+
+    func feed(_ buffer: AVAudioPCMBuffer, channel: AudioChannel) {
+        // Forwarded while holding the lock so a switch that starts between
+        // "read the engine" and "feed it" can never strand a buffer in a retired
+        // engine. Engine `feed`s only enqueue, so the lock is held briefly.
+        lock.lock()
+        defer { lock.unlock() }
+        if stopped { return }
+        if isHolding {
+            holdLocked(buffer, channel: channel)
+            return
+        }
+        active?.feed(buffer, channel: channel)
+    }
+
+    func notifyVADBoundary(channel: AudioChannel) {
+        // Advisory; during a switch there is no engine to tell.
+        let engine = lock.withLock { isHolding ? nil : active }
+        engine?.notifyVADBoundary(channel: channel)
+    }
+
+    func collectPendingFinals() -> [TranscriptUpdate] {
+        let engine = lock.withLock { active }
+        return engine?.collectPendingFinals() ?? []
+    }
+
+    // MARK: - Switching
+
+    /// Swaps the engine to one built for `localeIdentifier`. Runs on the main
+    /// actor because `makeEngine` is the coordinator's engine factory; the router's
+    /// own state is lock-protected, so the pipeline keeps feeding meanwhile.
+    /// The caller must not run two switches at once (the coordinator serializes).
+    @MainActor
+    func switchEngine(
+        to localeIdentifier: String,
+        releaseTimeout: Duration = RoutedTranscriber.releaseTimeout,
+        makeEngine: (String, Set<AudioChannel>) async throws -> TranscriptionProvider
+    ) async -> SwitchOutcome {
+        let previousLocale = self.localeIdentifier
+        guard !SpokenLanguage.sameLocale(previousLocale, localeIdentifier) else { return .unchanged }
+        guard beginHoldingAudio() else { return .cancelled }
+
+        await retireActiveEngine(releaseTimeout: releaseTimeout)
+        if isStopped { return .cancelled }
+
+        let channels = enabledChannelsValue
+        let newFailure: Error
+        do {
+            let engine = try await makeEngine(localeIdentifier, channels)
+            if install(engine, localeIdentifier: localeIdentifier) { return .switched }
+            // Stopped while the model loaded: don't let it outlive the session.
+            await engine.stopAndWaitForRelease(timeout: releaseTimeout)
+            return .cancelled
+        } catch {
+            newFailure = error
+        }
+        if isStopped { return .cancelled }
+
+        wpWarn("[Router] engine for \(localeIdentifier) failed to start (\(newFailure.localizedDescription)); restoring \(previousLocale)")
+        do {
+            let engine = try await makeEngine(previousLocale, channels)
+            if install(engine, localeIdentifier: previousLocale) {
+                return .restoredPrevious(newFailure.localizedDescription)
+            }
+            await engine.stopAndWaitForRelease(timeout: releaseTimeout)
+            return .cancelled
+        } catch {
+            if isStopped { return .cancelled }
+            wpError("[Router] could not restore \(previousLocale) either: \(error.localizedDescription)")
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    /// Step 1: from now on audio is held here instead of reaching an engine.
+    /// False once the router is stopped.
+    func beginHoldingAudio() -> Bool {
+        lock.withLock {
+            guard !stopped else { return false }
+            isHolding = true
+            droppedWhileHolding = 0
+            return true
+        }
+    }
+
+    /// Step 2: flush, stop and release the active engine.
+    func retireActiveEngine(releaseTimeout: Duration) async {
+        let engine: TranscriptionProvider? = lock.withLock {
+            let current = active
+            active = nil
+            return current
+        }
+        guard let engine else { return }
+        // Open lines become finals now, while this engine's relay is still
+        // current. They are also yielded directly so they land even if the relay
+        // hasn't caught up; consumers key by id, so the copy merges in place.
+        for update in engine.collectPendingFinals() {
+            yieldIfRunning(update)
+        }
+        // The relay stays current through the drain, so the last words the old
+        // engine decodes on teardown (Parakeet's lookahead) are kept.
+        await engine.stopAndWaitForRelease(timeout: releaseTimeout)
+        let relay: Task<Void, Never>? = lock.withLock {
+            generation += 1
+            let relay = relayTask
+            relayTask = nil
+            return relay
+        }
+        relay?.cancel()
+    }
+
+    /// Step 4: replay held audio into `engine` in arrival order, then forward
+    /// live. Returns false if the router was stopped; the caller then owns
+    /// `engine` and must stop it.
+    func install(_ engine: TranscriptionProvider, localeIdentifier: String) -> Bool {
+        let started: Bool = lock.withLock {
+            guard !stopped else { return false }
+            generation += 1
+            relayTask?.cancel()
+            relayTask = Self.makeRelay(for: engine, generation: generation, router: self)
+            return true
+        }
+        guard started else { return false }
+
+        // Replay in batches outside the lock so the pipeline isn't blocked while
+        // seconds of audio are pushed in; whatever arrives meanwhile is held
+        // behind the batch and goes out in the next round, keeping order.
+        while true {
+            lock.lock()
+            if stopped {
+                lock.unlock()
+                return false
+            }
+            if held.isEmpty {
+                active = engine
+                activeLocale = localeIdentifier
+                isHolding = false
+                let dropped = droppedWhileHolding
+                droppedWhileHolding = 0
+                lock.unlock()
+                if dropped > 0 {
+                    wpWarn("[Router] dropped \(dropped) held audio buffer(s) while switching engines (over \(Int(maxHeldSecondsPerChannel)) s per channel)")
+                }
+                return true
+            }
+            let batch = held
+            held.removeAll()
+            heldSeconds.removeAll()
+            lock.unlock()
+            for item in batch {
+                engine.feed(item.buffer, channel: item.channel)
+            }
+        }
+    }
+
+    // MARK: - Private
+
+    /// Capture hands every frame over in a freshly allocated buffer (the
+    /// converters allocate per call, and `AudioFrameCoalescer` gives up ownership
+    /// of what it returns), so holding a reference is safe without a copy.
+    private func holdLocked(_ buffer: AVAudioPCMBuffer, channel: AudioChannel) {
+        let rate = buffer.format.sampleRate
+        let seconds = rate > 0 ? Double(buffer.frameLength) / rate : 0
+        held.append(HeldBuffer(buffer: buffer, channel: channel, seconds: seconds))
+        heldSeconds[channel, default: 0] += seconds
+        while heldSeconds[channel, default: 0] > maxHeldSecondsPerChannel,
+              let oldest = held.firstIndex(where: { $0.channel == channel }) {
+            heldSeconds[channel, default: 0] -= held[oldest].seconds
+            held.remove(at: oldest)
+            droppedWhileHolding += 1
+        }
+    }
+
+    private func yieldIfRunning(_ update: TranscriptUpdate) {
+        lock.withLock {
+            guard !stopped else { return }
+            continuation.yield(update)
+        }
+    }
+
+    /// Forwards `update` if `generation` is still current. False ends the relay.
+    fileprivate func forward(_ update: TranscriptUpdate, generation: Int) -> Bool {
+        lock.withLock {
+            guard !stopped, generation == self.generation else { return false }
+            continuation.yield(update)
+            return true
+        }
+    }
+
+    /// Relays one engine's updates into the router's single stream. Holds the
+    /// engine's stream, not the engine, so a retired engine can deinit.
+    private static func makeRelay(
+        for engine: TranscriptionProvider,
+        generation: Int,
+        router: RoutedTranscriber
+    ) -> Task<Void, Never> {
+        let stream = engine.transcripts
+        return Task.detached { [weak router] in
+            for await update in stream {
+                guard let router, router.forward(update, generation: generation) else { return }
+            }
+        }
+    }
+
+    deinit {
+        relayTask?.cancel()
+        active?.stop()
+        continuation.finish()
+    }
+}

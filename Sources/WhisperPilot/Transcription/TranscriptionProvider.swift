@@ -32,4 +32,51 @@ protocol TranscriptionProvider: AnyObject, Sendable {
     /// `ConversationContext` (which gates on `isFinal=true`). Idempotent: a second
     /// call with no new partial in between returns an empty array.
     func collectPendingFinals() -> [TranscriptUpdate]
+    /// `stop()`, then wait (at most `timeout`) until the engine has actually let go
+    /// of its model, so a replacement engine never loads while this one is still
+    /// resident. Engines whose teardown is synchronous, or whose model lives
+    /// outside the process, use the default: just `stop()`.
+    func stopAndWaitForRelease(timeout: Duration) async
+}
+
+extension TranscriptionProvider {
+    func stopAndWaitForRelease(timeout: Duration) async {
+        stop()
+    }
+}
+
+/// Waits for engine teardown tasks with a deadline, without ever blocking past it.
+enum EngineRelease {
+    /// Returns true when every task finished within `timeout`. A task that is
+    /// still running after the deadline keeps running; only the wait ends.
+    static func wait(for tasks: [Task<Void, Never>], timeout: Duration) async -> Bool {
+        guard !tasks.isEmpty else { return true }
+        let once = ResumeOnce()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let timer = Task.detached {
+                try? await Task.sleep(for: timeout)
+                if once.claim() { continuation.resume(returning: false) }
+            }
+            Task.detached {
+                for task in tasks { await task.value }
+                if once.claim() {
+                    timer.cancel()
+                    continuation.resume(returning: true)
+                }
+            }
+        }
+    }
+
+    private final class ResumeOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var claimed = false
+
+        func claim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if claimed { return false }
+            claimed = true
+            return true
+        }
+    }
 }

@@ -26,7 +26,7 @@ Every setting below is reachable from the overlay's `…` menu → **Settings**.
 | Setting | Default | Notes |
 | --- | --- | --- |
 | **Response style** | `concise` | One of `concise` / `detailed` / `strategic` / `follow-up`. Tunes the system prompt. |
-| **Locale** | system locale | Match the language being spoken. English locales use the high-accuracy Parakeet engine (one-time ~600 MB model download, cached in `~/Library/Application Support/FluidAudio/`); other locales use Apple's locale-bound speech engines. |
+| **Locale** | system locale | Match the language being spoken. English locales use the high-accuracy Parakeet engine (one-time ~600 MB model download, cached in `~/Library/Application Support/FluidAudio/`); other locales use Apple's locale-bound speech engines. The overlay's **PT \| EN** selector sets this same value (see below). |
 | **Auto-send to AI** | `Off` | `Off` / `30 s` / `1 min` / `2 min` / `5 min`. When on, the assistant proactively summarizes recent transcript on every tick. Skipped if no new transcripts since the last send. |
 
 Transcript line-breaking is no longer configurable: lines split automatically at natural utterance boundaries (a ~1.5 s pause), the same cadence Meet/Teams captions use.
@@ -50,6 +50,15 @@ Transcript line-breaking is no longer configurable: lines split automatically at
 | --- | --- | --- |
 | **Always on top** | On | Sets window level `.floating`. Keeps the overlay above your meeting window without alt-tabbing. |
 | **Click-through** | Off | Ignores mouse events on the overlay so clicks pass through to whatever's behind it. Useful when you only want the overlay to be readable, not interactive. |
+| **Show CPU usage in overlay** (Appearance) | Off | Appends ` · CPU 37%` to the header's counters line while listening: the whole Mac's CPU usage across all cores (like Activity Monitor's total), not just Whisper Pilot. Sampled about every 2 s from Mach `host_statistics`, only while listening with this on and the full header shown (hidden in compact chrome). When off, nothing is sampled. |
+
+### Meeting language selector (overlay header)
+
+The **PT \| EN** control next to ▶ picks the language spoken in the meeting. It writes the same *Locale* setting as Settings → General, keeping the region you already use (pt-PT stays pt-PT, en-GB stays en-GB; otherwise pt-BR / en-US). If *Locale* is another language, neither half is lit and either can be picked.
+
+- **Not listening:** only the setting changes; the next ▶ starts in that language.
+- **Listening:** the switch happens live. Audio capture keeps running and the transcript, chat, session and mute states are untouched. Audio arriving during the swap is held (up to 30 s per channel) and replayed into the new engine, the old engine's model is released before the new one loads (never two at once), and live translation restarts with the new source language. A note confirms the switch.
+- Portuguese uses Apple's speech engines, which need the Speech Recognition permission. Without it the switch is refused with a note and transcription continues in the previous language. If the new engine fails to start, the previous language's engine is restored and the setting reverted.
 
 ## Resetting everything
 

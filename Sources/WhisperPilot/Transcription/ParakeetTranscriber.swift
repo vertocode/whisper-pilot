@@ -77,13 +77,31 @@ final class ParakeetTranscriber: TranscriptionProvider, @unchecked Sendable {
     }
 
     func stop() {
+        _ = detachAndFinishPipes()
+    }
+
+    /// Stops, then waits for each channel's pump to run its teardown
+    /// (`manager.finish()` + `cleanup()`), which is when the ASR models are
+    /// actually let go. Used by a live language switch so the next engine's model
+    /// never loads while this one's is still in memory.
+    func stopAndWaitForRelease(timeout: Duration) async {
+        let pumps = detachAndFinishPipes().compactMap(\.pumpCompletion)
+        if await EngineRelease.wait(for: pumps, timeout: timeout) {
+            wpInfo("Parakeet: models released")
+        } else {
+            wpWarn("Parakeet: models not released within \(timeout); continuing")
+        }
+    }
+
+    private func detachAndFinishPipes() -> [Pipe] {
         mutex.lock()
         isStopped = true
-        let current = pipes
+        let current = Array(pipes.values)
         pipes.removeAll()
         mutex.unlock()
-        for pipe in current.values { pipe.finish() }
+        for pipe in current { pipe.finish() }
         wpInfo("Parakeet: stopped")
+        return current
     }
 
     func feed(_ buffer: AVAudioPCMBuffer, channel: AudioChannel) {
@@ -133,6 +151,10 @@ private final class Pipe: @unchecked Sendable {
     private var lastVolatileText = ""
     private var consecutiveErrors = 0
     private static let maxConsecutiveErrors = 20
+    /// The pump task; it ends after the engine's teardown, so awaiting it is
+    /// how a caller knows the models are gone.
+    private var pumpTask: Task<Void, Never>?
+    var pumpCompletion: Task<Void, Never>? { mutex.withLock { pumpTask } }
 
     static func make(
         channel: AudioChannel,
@@ -224,7 +246,7 @@ private final class Pipe: @unchecked Sendable {
     }
 
     private func startPump(input: AsyncStream<AVAudioPCMBuffer>) {
-        Task.detached { [weak self, channel] in
+        let task = Task.detached { [weak self, channel] in
             guard let self else { return }
             var buffersFed = 0
             for await buffer in input {
@@ -283,6 +305,7 @@ private final class Pipe: @unchecked Sendable {
             await self.manager.cleanup()
             wpInfo("Parakeet.\(channel) pump ended after \(buffersFed) buffers")
         }
+        mutex.withLock { pumpTask = task }
     }
 
     private func absorbAndEmit(_ timings: [TokenTiming], decodedEverything: Bool = false) {

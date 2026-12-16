@@ -50,6 +50,7 @@ final class SettingsStore: ObservableObject {
         static let safetyValveCPUPercent = "performance.safetyValveCPUPercentV2"
         static let safetyValveMemoryMB = "performance.safetyValveMemoryMBV2"
         static let alwaysTranscribeMic = "performance.alwaysTranscribeMic"
+        static let showSystemCPUInOverlay = "overlay.showSystemCPU"
         static let onboardingCompletedVersion = "onboarding.completedVersion"
         static let setupDeferredBuild = "onboarding.setupDeferredBuild"
         static let keychainApprovedBuild = "keychain.approvedBuild"
@@ -449,6 +450,12 @@ final class SettingsStore: ObservableObject {
     /// each session by hand. The in-session mic toggle still re-enables it on demand.
     @Published var alwaysTranscribeMic: Bool {
         didSet { defaults.set(alwaysTranscribeMic, forKey: Keys.alwaysTranscribeMic) }
+    }
+
+    /// Shows the whole Mac's CPU usage in the overlay header while listening.
+    /// Default off; when off nothing is sampled at all.
+    @Published var showSystemCPUInOverlay: Bool {
+        didSet { defaults.set(showSystemCPUInOverlay, forKey: Keys.showSystemCPUInOverlay) }
     }
 
     /// Builds the governor config from the user's tunable thresholds. Sustain and
@@ -870,6 +877,7 @@ final class SettingsStore: ObservableObject {
         self.safetyValveMemoryMB = defaults.object(forKey: Keys.safetyValveMemoryMB) as? Int
             ?? ResourceGovernorConfig.defaultMemoryTier1MB
         self.alwaysTranscribeMic = defaults.object(forKey: Keys.alwaysTranscribeMic) as? Bool ?? true
+        self.showSystemCPUInOverlay = defaults.object(forKey: Keys.showSystemCPUInOverlay) as? Bool ?? false
         restoreKeychainAccess()
     }
 }

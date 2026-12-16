@@ -128,6 +128,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             adoptTranslationSession: { [weak self] session in
                 self?.coordinator.adoptTranslationSession(session)
+            },
+            selectSpokenLanguage: { [weak self] language in
+                print("[WP] action.selectSpokenLanguage fired (\(language.rawValue))")
+                self?.coordinator.selectSpokenLanguage(language)
             }
         )
 

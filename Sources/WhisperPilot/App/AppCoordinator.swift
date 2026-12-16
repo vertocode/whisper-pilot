@@ -54,7 +54,16 @@ final class AppCoordinator {
     /// so trigger events from the new session aren't lost to a dead iterator.
     private var triggerEngine = TriggerEngine()
 
-    private var transcriber: TranscriptionProvider?
+    /// The session's stable transcriber. The engine behind it can be swapped live by
+    /// the overlay's PT | EN selector (see `RoutedTranscriber`).
+    private var transcriber: RoutedTranscriber?
+    /// Latest language picked in the overlay that the running engine hasn't caught
+    /// up with yet. Switches run one at a time; only the newest pick is applied.
+    private var requestedSpokenLocale: String?
+    private var languageSwitchTask: Task<Void, Never>?
+    /// Last locale used for each selector language, so EN → PT → EN returns to
+    /// en-GB rather than en-US for someone who picked en-GB in Settings.
+    private var rememberedSpokenLocales: [SpokenLanguage: String] = [:]
     private var aiProvider: AIProvider?
     /// Model the active `aiProvider` was built with. Used to detect drift when the user
     /// changes the model in Settings (provider needs rebuilding) and to know what to
@@ -110,6 +119,9 @@ final class AppCoordinator {
     private var resourceGovernor = ResourceGovernor()
     private var resourceSampler: ResourceSampling = ResourceSampler()
     private var resourceMonitorTask: Task<Void, Never>?
+    /// Whole-Mac CPU readout for the overlay header. Off by default; ticks from the
+    /// resource monitor loop, so it never runs outside a listening session.
+    private var systemCPUSampler = SystemCPUOverlaySampler()
     /// True once Tier-1 has engaged for the current high-load episode. Tier-1
     /// re-emits `.tier1Pause` on every sample while load stays high; this latch
     /// makes the side effects (pause AI, cancel completions, post the alert) fire
@@ -463,6 +475,12 @@ final class AppCoordinator {
     }
 
     private func refreshDerivedState() {
+        // The CPU readout setting was switched off (or the header line hidden):
+        // hide the value now; the monitor's next tick stops sampling.
+        if overlayState.systemCPUPercent != nil,
+           !settings.showSystemCPUInOverlay || settings.overlayCompactChrome {
+            overlayState.systemCPUPercent = nil
+        }
         // Sync the live `aiProvider` reference with the current active model
         // and whichever key its vendor needs. Runs whether or not we're
         // actively listening — composer prompts work independently.
@@ -519,6 +537,9 @@ final class AppCoordinator {
         inProgressStartupGeneration = startupGeneration
         defer {
             inProgressStartupGeneration = nil
+            // A selector click during a startup that didn't make it is already in
+            // the setting; the next ▶ uses it, so there's nothing to switch live.
+            if !isRunning { requestedSpokenLocale = nil }
             overlayState.status = .afterStartupReturned(
                 current: overlayState.status,
                 isRunning: isRunning,
@@ -566,11 +587,15 @@ final class AppCoordinator {
             )
             return
         }
-        if !usesParakeetEngine, permissions.snapshot.speechRecognition != .granted {
+        // The locale is read once here so the permission check and the engine
+        // agree even if the overlay's language selector is clicked mid-startup
+        // (that click is applied as a live switch once startup finishes).
+        let startupLocale = settings.localeIdentifier
+        if !Self.usesParakeet(localeIdentifier: startupLocale), permissions.snapshot.speechRecognition != .granted {
             wpWarn("[Coordinator] speech recognition not allowed for a non-English locale — stopping before capture starts")
             await blockStartup(
                 for: .speechRecognition,
-                note: "⚠️ Speech Recognition isn't allowed, and it is needed to transcribe \(settings.localeIdentifier). Open Setup to allow it."
+                note: "⚠️ Speech Recognition isn't allowed, and it is needed to transcribe \(startupLocale). Open Setup to allow it."
             )
             return
         }
@@ -661,9 +686,20 @@ final class AppCoordinator {
         // integration. AI features (detected-question triggers, auto-send, the composer)
         // noop until a key is present.
         wpInfo("[Coordinator] starting modules")
-        let transcriber: TranscriptionProvider
+        // A language switch from the previous session may still be releasing or
+        // loading a model; let it finish so two models are never resident at once.
+        if let pendingSwitch = languageSwitchTask {
+            await pendingSwitch.value
+            guard startupGeneration == sessionGeneration else {
+                await abortStartupCapture()
+                return
+            }
+        }
+        let channels = transcriptionChannels()
+        let transcriber: RoutedTranscriber
         do {
-            transcriber = try await makeStartedTranscriber()
+            let engine = try await makeStartedTranscriber(localeIdentifier: startupLocale, channels: channels)
+            transcriber = RoutedTranscriber(engine: engine, localeIdentifier: startupLocale, enabledChannels: channels)
         } catch {
             guard startupGeneration == sessionGeneration else {
                 await abortStartupCapture()
@@ -769,6 +805,8 @@ final class AppCoordinator {
         startNoFramesWatchdog()
         startResourceMonitor()
         Task { [weak self] in await self?.startTranslationIfNeeded() }
+        // The PT | EN selector was clicked while starting up: apply it live now.
+        drainSpokenLanguageRequests()
     }
 
     // MARK: - Live translation
@@ -997,6 +1035,133 @@ final class AppCoordinator {
         Locale.current.localizedString(forIdentifier: identifier) ?? identifier
     }
 
+    // MARK: - Meeting language (overlay PT | EN selector)
+
+    /// The overlay's PT | EN selector. Always updates the persisted
+    /// `localeIdentifier`, so Settings, the transcript chips, translation and the
+    /// next session all follow. While listening it also swaps the speech engine
+    /// live — capture, session, transcript, chat and mute states are untouched.
+    func selectSpokenLanguage(_ language: SpokenLanguage) {
+        let current = settings.localeIdentifier
+        let currentLanguage = SpokenLanguage(localeIdentifier: current)
+        // Same language: keep its region as is. Otherwise return to the region
+        // last used for that language (en-GB stays en-GB across EN → PT → EN).
+        let base = currentLanguage == language ? current : (rememberedSpokenLocales[language] ?? current)
+        let target = language.localeIdentifier(preservingRegionFrom: base)
+        if let currentLanguage, currentLanguage != language {
+            rememberedSpokenLocales[currentLanguage] = current
+        }
+        if current != target {
+            wpInfo("[Coordinator] meeting language set to \(target) from the overlay (was \(current))")
+            settings.localeIdentifier = target
+        }
+        // Not listening: the setting alone is the change; the next ▶ uses it.
+        guard isRunning || isStartingUp else { return }
+        requestedSpokenLocale = target
+        drainSpokenLanguageRequests()
+    }
+
+    /// Runs queued language switches one at a time. Rapid clicks collapse into
+    /// the newest pick. Started on a click, or at the end of a startup during
+    /// which the selector was clicked. No timers: it only runs while there is
+    /// a pick to apply.
+    private func drainSpokenLanguageRequests() {
+        guard languageSwitchTask == nil, isRunning, requestedSpokenLocale != nil else { return }
+        overlayState.isSwitchingSpokenLanguage = true
+        languageSwitchTask = Task { @MainActor [weak self] in
+            await self?.runSpokenLanguageSwitches()
+            self?.overlayState.isSwitchingSpokenLanguage = false
+            self?.languageSwitchTask = nil
+        }
+    }
+
+    private func runSpokenLanguageSwitches() async {
+        while let target = requestedSpokenLocale {
+            requestedSpokenLocale = nil
+            guard isRunning, stopsInFlight == 0 else { return }
+            await switchSpokenLanguage(to: target)
+        }
+    }
+
+    /// One live switch. The router holds incoming audio, releases the old engine
+    /// (and its model) before the new one loads, then replays the held audio into
+    /// the new engine — see `RoutedTranscriber.switchEngine`.
+    private func switchSpokenLanguage(to target: String) async {
+        guard let router = transcriber, !router.isStopped else { return }
+        let previous = router.localeIdentifier
+        guard !SpokenLanguage.sameLocale(previous, target) else { return }
+        let generation = sessionGeneration
+        let targetName = spokenLanguageName(target)
+        let previousName = spokenLanguageName(previous)
+
+        // Apple's engines (every non-English locale) need Speech Recognition.
+        // Check before touching the running engine so a refusal costs nothing.
+        if !Self.usesParakeet(localeIdentifier: target), !speechRecognitionAllowed() {
+            wpWarn("[Coordinator] meeting language switch to \(target) refused: Speech Recognition not allowed")
+            revertSpokenLanguageSetting(failed: target, restoredTo: previous)
+            overlayState.appendSystemNote(
+                "⚠️ Can't switch to \(targetName): Speech Recognition isn't allowed, and it is needed to transcribe \(targetName). Still transcribing in \(previousName). Open Setup to allow it.",
+                category: .general
+            )
+            return
+        }
+
+        wpInfo("[Coordinator] switching meeting language live: \(previous) → \(target)")
+        let outcome = await router.switchEngine(to: target) { [weak self] locale, channels in
+            guard let self else { throw CancellationError() }
+            return try await self.makeStartedTranscriber(localeIdentifier: locale, channels: channels)
+        }
+        switch outcome {
+        case .unchanged, .cancelled:
+            return
+        case .switched:
+            wpInfo("[Coordinator] meeting language now \(target)")
+            overlayState.appendSystemNote("🌐 Meeting language switched to \(targetName).", category: .general)
+            // Live translation is built for one source language. Rebuild it for
+            // the new one (it turns itself off when source == target). Rows
+            // already translated keep their translations. Skipped when another
+            // pick is queued — that switch rebuilds it.
+            guard requestedSpokenLocale == nil, isRunning, sessionGeneration == generation else { return }
+            await stopTranslation()
+            guard isRunning, sessionGeneration == generation else { return }
+            await startTranslationIfNeeded()
+        case .restoredPrevious(let reason):
+            revertSpokenLanguageSetting(failed: target, restoredTo: previous)
+            overlayState.appendSystemNote(
+                "⚠️ Couldn't switch to \(targetName) (\(reason)). Still transcribing in \(previousName).",
+                category: .general
+            )
+        case .failed(let reason):
+            // Neither language's engine would start. A session that looks live
+            // but transcribes nothing is worse than an honest stop.
+            guard isRunning, sessionGeneration == generation else { return }
+            revertSpokenLanguageSetting(failed: target, restoredTo: previous)
+            ErrorReporter.offer(kind: "transcriber-switch", title: "Speech engine failed while switching language",
+                                detail: "Switching the meeting language failed and the previous engine could not restart: \(reason)")
+            await stopListening()
+            overlayState.appendSystemNote(
+                "⚠️ Transcription stopped: couldn't start speech recognition for \(targetName) or \(previousName) (\(reason)). Press ▶ to try again.",
+                category: .general
+            )
+        }
+    }
+
+    /// Puts the setting back after a switch that didn't happen — unless the user
+    /// already picked something else, which then wins.
+    private func revertSpokenLanguageSetting(failed target: String, restoredTo previous: String) {
+        guard requestedSpokenLocale == nil, settings.localeIdentifier == target else { return }
+        settings.localeIdentifier = previous
+    }
+
+    private func speechRecognitionAllowed() -> Bool {
+        permissions.snapshot.speechRecognition == .granted
+            || SFSpeechRecognizer.authorizationStatus() == .authorized
+    }
+
+    private func spokenLanguageName(_ identifier: String) -> String {
+        SpokenLanguage(localeIdentifier: identifier)?.displayName ?? languageName(identifier)
+    }
+
     // MARK: - Performance safety valve
 
     /// Begins polling the resource sampler while listening. Runs at ~1.3 Hz and
@@ -1026,6 +1191,9 @@ final class AppCoordinator {
                 // Publish for the live Diagnostics readout on every tick — independent
                 // of the valve, so the numbers update even when the valve is disabled.
                 self.overlayState.publishResourceSample(sample)
+                // Whole-Mac CPU for the overlay header: off by default, and when
+                // off this reads nothing at all. Samples every ~2 s otherwise.
+                self.tickSystemCPUReadout()
                 // Valve disabled in Settings: sample for the readout only, never trip
                 // the governor (reverts to the old no-limit behavior).
                 guard self.settings.safetyValveEnabled else {
@@ -1041,11 +1209,32 @@ final class AppCoordinator {
         }
     }
 
+    /// One resource-monitor tick for the overlay's whole-Mac CPU readout. The
+    /// value lives in `ActivityCounters`, so a new reading redraws only the
+    /// header's counters line, never the whole overlay.
+    private func tickSystemCPUReadout() {
+        let shouldSample = SystemCPUOverlaySampler.shouldSample(
+            settingEnabled: settings.showSystemCPUInOverlay,
+            isListening: isRunning,
+            readoutVisible: !settings.overlayCompactChrome
+        )
+        switch systemCPUSampler.tick(shouldSample: shouldSample, read: SystemCPUTicksReader.read) {
+        case .keep:
+            break
+        case .clear:
+            if overlayState.systemCPUPercent != nil { overlayState.systemCPUPercent = nil }
+        case .show(let percent):
+            if overlayState.systemCPUPercent != percent { overlayState.systemCPUPercent = percent }
+        }
+    }
+
     /// Stops the resource monitor and clears the valve's per-session state. Called
     /// from `stopListening` so the next session starts with a clean governor.
     private func stopResourceMonitor() {
         resourceMonitorTask?.cancel()
         resourceMonitorTask = nil
+        systemCPUSampler.reset()
+        if overlayState.systemCPUPercent != nil { overlayState.systemCPUPercent = nil }
         resourceGovernor.reset()
         // Clear the live readout — the monitor only samples while listening, so an
         // idle session shows "—" rather than a stale last reading.
@@ -1452,6 +1641,9 @@ final class AppCoordinator {
         stopsInFlight += 1
         defer { stopsInFlight -= 1 }
         sessionGeneration += 1
+        // An in-flight language switch sees the router stopped below and releases
+        // whatever it built; a queued one has no session left to apply to.
+        requestedSpokenLocale = nil
         log.info("⏹ stopListening")
         // Nothing reads the transcriber's stream once the consumers are
         // cancelled, so take the line still being spoken first.
@@ -2251,13 +2443,15 @@ final class AppCoordinator {
     /// 3. **`SFSpeechRecognizer`** legacy path on older systems.
     ///
     /// Throws only when every applicable path fails.
-    private func makeStartedTranscriber() async throws -> TranscriptionProvider {
-        // Tell the transcriber only about channels we'll actually feed. Without
-        // the mic flag, an unused mic pipe still spins up its own recognizer task
-        // that fires "No speech detected" after a silent timeout — pure noise in
-        // the user's log and a misleading signal during debugging.
-        var channels: Set<AudioChannel> = [.system]
-        if settings.captureMicrophone { channels.insert(.microphone) }
+    ///
+    /// Takes the locale and channels explicitly (rather than reading Settings) so a
+    /// live language switch builds its engine for the requested language with the
+    /// same channels the running session was started with.
+    private func makeStartedTranscriber(
+        localeIdentifier: String,
+        channels: Set<AudioChannel>
+    ) async throws -> TranscriptionProvider {
+        let locale = Locale(identifier: localeIdentifier)
 
         // Set when Parakeet fails; the note is posted only once an Apple engine
         // actually starts, so we never claim a fallback that didn't happen.
@@ -2268,7 +2462,7 @@ final class AppCoordinator {
         }
 
         // Parakeet is English-only; other locales go straight to the Apple engines.
-        if settings.localeIdentifier.lowercased().hasPrefix("en") {
+        if Self.usesParakeet(localeIdentifier: localeIdentifier) {
             let parakeet = ParakeetTranscriber(statusNote: { [weak self] note in
                 Task { @MainActor [weak self] in
                     self?.overlayState.appendSystemNote(note, category: .general)
@@ -2284,11 +2478,11 @@ final class AppCoordinator {
                 parakeet.stop()
             }
         } else {
-            wpInfo("[Coordinator] locale \(settings.localeIdentifier) is not English — using Apple speech engines")
+            wpInfo("[Coordinator] locale \(localeIdentifier) is not English — using Apple speech engines")
         }
 
         if #available(macOS 26.0, *) {
-            let modern = SpeechAnalyzerTranscriber(locale: settings.locale)
+            let modern = SpeechAnalyzerTranscriber(locale: locale)
             do {
                 try await modern.start(enabledChannels: channels)
                 wpInfo("[Coordinator] using SpeechAnalyzer (macOS 26+) transcriber (channels=\(channels))")
@@ -2299,11 +2493,21 @@ final class AppCoordinator {
                 modern.stop()
             }
         }
-        let legacy = AppleSpeechTranscriber(locale: settings.locale)
+        let legacy = AppleSpeechTranscriber(locale: locale)
         try await legacy.start(enabledChannels: channels)
         wpInfo("[Coordinator] using SFSpeechRecognizer transcriber (channels=\(channels))")
         announceFallbackIfNeeded()
         return legacy
+    }
+
+    /// Tell the transcriber only about channels we'll actually feed. Without
+    /// the mic flag, an unused mic pipe still spins up its own recognizer task
+    /// that fires "No speech detected" after a silent timeout — pure noise in
+    /// the user's log and a misleading signal during debugging.
+    private func transcriptionChannels() -> Set<AudioChannel> {
+        var channels: Set<AudioChannel> = [.system]
+        if settings.captureMicrophone { channels.insert(.microphone) }
+        return channels
     }
 
     // MARK: - Self-test
@@ -3226,8 +3430,8 @@ final class AppCoordinator {
 
     /// Same test `makeStartedTranscriber` uses to pick Parakeet. Parakeet runs
     /// on the Neural Engine and needs no Speech Recognition permission.
-    private var usesParakeetEngine: Bool {
-        settings.localeIdentifier.lowercased().hasPrefix("en")
+    private static func usesParakeet(localeIdentifier: String) -> Bool {
+        localeIdentifier.lowercased().hasPrefix("en")
     }
 
     /// Stops a Play press that can't proceed for lack of a permission. The

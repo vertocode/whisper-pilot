@@ -508,6 +508,8 @@ struct SettingsView: View {
                 Toggle("Show live transcript pane", isOn: $store.overlayShowTranscript)
                 Toggle("Show Summary & Action buttons", isOn: $store.overlayShowExtraActions)
                 Toggle("Compact chrome (denser, smaller)", isOn: $store.overlayCompactChrome)
+                Toggle("Show CPU usage in overlay", isOn: $store.showSystemCPUInOverlay)
+                FormHint("Shows the Mac's overall CPU usage in the overlay header while listening. Off by default.")
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
                         Text("Background opacity")

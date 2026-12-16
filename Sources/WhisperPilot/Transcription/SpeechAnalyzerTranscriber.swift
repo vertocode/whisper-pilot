@@ -100,13 +100,28 @@ final class SpeechAnalyzerTranscriber: TranscriptionProvider, @unchecked Sendabl
     }
 
     func stop() {
+        _ = detachAndFinishPipes()
+    }
+
+    /// Stops, then waits for each analyzer to finish finalizing, so a live
+    /// language switch doesn't start the next engine while this one still holds
+    /// its analyzer.
+    func stopAndWaitForRelease(timeout: Duration) async {
+        let finishing = detachAndFinishPipes().compactMap(\.finishCompletion)
+        if !(await EngineRelease.wait(for: finishing, timeout: timeout)) {
+            wpWarn("SpeechAnalyzer: analyzers not finalized within \(timeout); continuing")
+        }
+    }
+
+    private func detachAndFinishPipes() -> [Pipe] {
         mutex.lock()
         isStopped = true
-        let current = pipes
+        let current = Array(pipes.values)
         pipes.removeAll()
         mutex.unlock()
-        for pipe in current.values { pipe.finish() }
+        for pipe in current { pipe.finish() }
         wpInfo("SpeechAnalyzer: stopped")
+        return current
     }
 
     func feed(_ buffer: AVAudioPCMBuffer, channel: AudioChannel) {
@@ -167,6 +182,9 @@ private final class Pipe: @unchecked Sendable {
 
     private let mutex = NSLock()
     private var isFinished = false
+    /// Set by `finish()`; ends once the analyzer has finalized.
+    private var finishTask: Task<Void, Never>?
+    var finishCompletion: Task<Void, Never>? { mutex.withLock { finishTask } }
     /// Segment id for the analyzer's *current* audio range. The WWDC25 contract:
     /// volatile results for a range keep replacing each other until one last
     /// finalized result commits that range, after which the transcriber moves
@@ -330,7 +348,7 @@ private final class Pipe: @unchecked Sendable {
         // tail audio still in flight gets transcribed before we tear down.
         inputContinuation.finish()
         let analyzer = self.analyzer
-        Task.detached { [channel] in
+        let task = Task.detached { [channel] in
             do {
                 try await analyzer.finalizeAndFinishThroughEndOfInput()
                 wpInfo("SpeechAnalyzer.\(channel) finalized cleanly")
@@ -339,6 +357,7 @@ private final class Pipe: @unchecked Sendable {
                 await analyzer.cancelAndFinishNow()
             }
         }
+        mutex.withLock { finishTask = task }
     }
 
     private func startConsumingResults() {

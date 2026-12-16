@@ -222,12 +222,23 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var actionKind: ChatMessageAction? = nil
 }
 
-/// The two counters the overlay header shows while listening. Only the header's
-/// readout observes this object.
+/// The counters the overlay header shows while listening, plus the optional
+/// whole-Mac CPU reading. Only the header's readout observes this object.
 @MainActor
 final class ActivityCounters: ObservableObject {
     @Published var audioFrameCount: Int = 0
     @Published var transcriptCount: Int = 0
+    /// Whole-Mac CPU usage, 0–100 % across all cores. Nil when the setting is off,
+    /// when not listening, or before the first ~2 s sample is ready.
+    @Published var systemCPUPercent: Int? = nil
+
+    /// "120 audio · 4 transcripts" with " · CPU 37%" appended when a CPU reading
+    /// exists. One line, so the CPU value takes no extra space in the header.
+    nonisolated static func readoutText(audioFrames: Int, transcripts: Int, systemCPUPercent: Int?) -> String {
+        let counters = "\(audioFrames) audio · \(transcripts) transcripts"
+        guard let systemCPUPercent else { return counters }
+        return counters + " · CPU \(systemCPUPercent)%"
+    }
 }
 
 @MainActor
@@ -264,6 +275,15 @@ final class OverlayState: ObservableObject {
         get { counters.transcriptCount }
         set { counters.transcriptCount = newValue }
     }
+    /// Whole-Mac CPU for the header readout. Lives in `counters` for the same
+    /// reason as the counts: a new reading every ~2 s must not redraw everything.
+    var systemCPUPercent: Int? {
+        get { counters.systemCPUPercent }
+        set { counters.systemCPUPercent = newValue }
+    }
+    /// True while the speech engine is being swapped for a new meeting language.
+    /// Changes twice per switch, so publishing it here is cheap.
+    @Published var isSwitchingSpokenLanguage: Bool = false
     /// Per-channel frame counters. Lets the no-frames watchdog tell the user
     /// *which* side of the pipeline is silent — e.g., "mic is delivering audio
     /// but ProcessTap hasn't produced a single system frame", which is the

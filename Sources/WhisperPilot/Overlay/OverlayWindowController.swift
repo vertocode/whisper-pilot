@@ -65,6 +65,9 @@ struct OverlayActions {
     /// coordinator does the gated downcast. Passing nil means the host's task
     /// ended and the session is no longer valid.
     var adoptTranslationSession: (AnyObject?) -> Void = { _ in }
+    /// The header's PT | EN selector picked a meeting language. Sets the
+    /// transcription locale and, while listening, swaps the engine live.
+    var selectSpokenLanguage: (SpokenLanguage) -> Void = { _ in }
 }
 
 /// Translucent floating window. We use a real `NSWindow` (not `NSPanel`) so window managers

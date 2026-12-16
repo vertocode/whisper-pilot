@@ -249,6 +249,12 @@ struct OverlayView: View {
             .buttonStyle(.plain)
             .help(playButtonHelp)
 
+            SpokenLanguageToggle(
+                localeIdentifier: settings.localeIdentifier,
+                isSwitching: state.isSwitchingSpokenLanguage,
+                select: actions.selectSpokenLanguage
+            )
+
             ChannelMuteButton(
                 isMuted: state.isMicrophoneMuted,
                 activeIcon: "mic.fill",
@@ -1781,15 +1787,70 @@ private struct LogRow: View {
 }
 
 /// Observes the counters itself so their updates redraw this one line instead of
-/// the whole overlay.
+/// the whole overlay. The optional whole-Mac CPU reading rides on the same line,
+/// so it adds no height and its ~2 s updates stay just as contained.
 private struct ActivityCountersReadout: View {
     @ObservedObject var counters: ActivityCounters
 
     var body: some View {
-        Text("\(counters.audioFrameCount) audio · \(counters.transcriptCount) transcripts")
-            .font(.system(size: 9))
-            .foregroundStyle(.tertiary)
-            .monospacedDigit()
+        Text(ActivityCounters.readoutText(
+            audioFrames: counters.audioFrameCount,
+            transcripts: counters.transcriptCount,
+            systemCPUPercent: counters.systemCPUPercent
+        ))
+        .font(.system(size: 9))
+        .foregroundStyle(.tertiary)
+        .monospacedDigit()
+        .lineLimit(1)
+        .help(counters.systemCPUPercent == nil
+              ? "Audio buffers received and transcript updates this session."
+              : "Audio buffers received and transcript updates this session. CPU is the whole Mac's usage across all cores (every app, like Activity Monitor), not just Whisper Pilot.")
+    }
+}
+
+/// Compact "PT | EN" switch for the language spoken in the meeting. Highlights
+/// the current language; for any other locale neither half is lit and either can
+/// be picked. Same 22 pt height as the other header buttons.
+private struct SpokenLanguageToggle: View {
+    let localeIdentifier: String
+    let isSwitching: Bool
+    let select: (SpokenLanguage) -> Void
+
+    private static let help = "Meeting language: click to switch between Portuguese and English"
+
+    var body: some View {
+        let current = SpokenLanguage(localeIdentifier: localeIdentifier)
+        HStack(spacing: 1) {
+            segment(.portuguese, selected: current == .portuguese)
+            segment(.english, selected: current == .english)
+        }
+        .padding(2)
+        .frame(height: 22)
+        .background(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(Color.primary.opacity(0.07))
+        )
+        .opacity(isSwitching ? 0.55 : 1)
+        .help(isSwitching ? "Switching the meeting language…" : Self.help)
+    }
+
+    private func segment(_ language: SpokenLanguage, selected: Bool) -> some View {
+        Button { select(language) } label: {
+            Text(language.shortLabel)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(selected ? AnyShapeStyle(Color.white) : AnyShapeStyle(.secondary))
+                .frame(width: 20, height: 18)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(selected ? Color.accentColor : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(Self.help)
+        .accessibilityLabel(selected
+                            ? "Meeting language: \(language.displayName) (current)"
+                            : "Switch meeting language to \(language.displayName)")
     }
 }
 
