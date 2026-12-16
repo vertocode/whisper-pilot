@@ -51,7 +51,7 @@ struct TranslationSettingsTab: View {
 
                 statusRow
 
-                FormHint("Translated from the Locale set in General (currently \(languageName(store.localeIdentifier))), which is the language the speech recognizer is listening for. Changing the target applies the next time you press ▶ — a session translates one fixed pair, so switching mid-meeting would leave the transcript holding two languages.")
+                FormHint("Translated from the Locale set in General (currently \(languageName(store.localeIdentifier))), which is the language the speech recognizer is listening for. Changing the target applies the next time you press ▶. Switching the meeting language with the overlay's PT | EN selector rebuilds translation for the new source language right away.")
             }
 
             Section("Layout") {

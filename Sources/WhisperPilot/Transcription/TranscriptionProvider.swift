@@ -34,14 +34,19 @@ protocol TranscriptionProvider: AnyObject, Sendable {
     func collectPendingFinals() -> [TranscriptUpdate]
     /// `stop()`, then wait (at most `timeout`) until the engine has actually let go
     /// of its model, so a replacement engine never loads while this one is still
-    /// resident. Engines whose teardown is synchronous, or whose model lives
-    /// outside the process, use the default: just `stop()`.
-    func stopAndWaitForRelease(timeout: Duration) async
+    /// resident. Returns true once the model is released, false if it may still
+    /// be resident (the caller must then not load another model). Engines whose
+    /// teardown is synchronous, or whose model lives outside the process, use the
+    /// default: just `stop()`, which releases immediately.
+    @discardableResult
+    func stopAndWaitForRelease(timeout: Duration) async -> Bool
 }
 
 extension TranscriptionProvider {
-    func stopAndWaitForRelease(timeout: Duration) async {
+    @discardableResult
+    func stopAndWaitForRelease(timeout: Duration) async -> Bool {
         stop()
+        return true
     }
 }
 

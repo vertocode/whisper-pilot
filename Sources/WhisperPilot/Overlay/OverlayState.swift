@@ -284,6 +284,9 @@ final class OverlayState: ObservableObject {
     /// True while the speech engine is being swapped for a new meeting language.
     /// Changes twice per switch, so publishing it here is cheap.
     @Published var isSwitchingSpokenLanguage: Bool = false
+    /// Locale the speech engine is actually transcribing while listening; nil
+    /// when not listening. Changes only at start, stop and on each switch.
+    @Published var transcribingLocaleIdentifier: String? = nil
     /// Per-channel frame counters. Lets the no-frames watchdog tell the user
     /// *which* side of the pipeline is silent — e.g., "mic is delivering audio
     /// but ProcessTap hasn't produced a single system frame", which is the

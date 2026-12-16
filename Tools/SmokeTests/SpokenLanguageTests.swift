@@ -12,24 +12,35 @@ private final class CallLog: @unchecked Sendable {
 }
 
 /// Minimal engine: records start/stop and every fed buffer's marker (its first sample).
+/// `releases: false` simulates an engine whose model is still resident when the
+/// release wait gives up. `tailOnRelease` is emitted during the release wait,
+/// like a decoder's last words on teardown.
 private final class FakeEngine: TranscriptionProvider, @unchecked Sendable {
     let name: String
     let transcripts: AsyncStream<TranscriptUpdate>
     private let continuation: AsyncStream<TranscriptUpdate>.Continuation
     private let log: CallLog
+    private let releases: Bool
+    private let tailOnRelease: String?
     private let lock = NSLock()
     private var fedMarkers: [(Int, AudioChannel)] = []
+    private var eventLog: [String] = []
     private var pendingFinal: TranscriptUpdate?
 
-    init(_ name: String, log: CallLog) {
+    init(_ name: String, log: CallLog, releases: Bool = true, tailOnRelease: String? = nil) {
         self.name = name
         self.log = log
+        self.releases = releases
+        self.tailOnRelease = tailOnRelease
         let (stream, sink) = AsyncStream<TranscriptUpdate>.makeStream()
         self.transcripts = stream
         self.continuation = sink
     }
 
     var fed: [Int] { lock.withLock { fedMarkers.map(\.0) } }
+    /// Feeds ("a<marker>") and VAD boundaries ("b") in the order they arrived,
+    /// suffixed with the channel ("/s" system, "/m" microphone).
+    var events: [String] { lock.withLock { eventLog } }
     func fed(on channel: AudioChannel) -> [Int] { lock.withLock { fedMarkers.filter { $0.1 == channel }.map(\.0) } }
     func setPendingFinal(_ update: TranscriptUpdate) { lock.withLock { pendingFinal = update } }
     func emit(_ text: String, isFinal: Bool = true) {
@@ -37,12 +48,29 @@ private final class FakeEngine: TranscriptionProvider, @unchecked Sendable {
     }
 
     func start(enabledChannels: Set<AudioChannel>) async throws { log.add("\(name).start") }
-    func stop() { log.add("\(name).stop") }
+    func stop() {
+        log.add("\(name).stop")
+        // Like the real engines once released: no more output, stream ends.
+        if releases { continuation.finish() }
+    }
+    func stopAndWaitForRelease(timeout: Duration) async -> Bool {
+        if let tailOnRelease {
+            continuation.yield(TranscriptUpdate(id: UUID(), text: tailOnRelease, isFinal: true, channel: .system, timestamp: Date()))
+        }
+        stop()
+        log.add("\(name).released=\(releases)")
+        return releases
+    }
     func feed(_ buffer: AVAudioPCMBuffer, channel: AudioChannel) {
         let marker = Int(buffer.floatChannelData?[0][0] ?? -1)
-        lock.withLock { fedMarkers.append((marker, channel)) }
+        lock.withLock {
+            fedMarkers.append((marker, channel))
+            eventLog.append("a\(marker)/\(channel == .system ? "s" : "m")")
+        }
     }
-    func notifyVADBoundary(channel: AudioChannel) {}
+    func notifyVADBoundary(channel: AudioChannel) {
+        lock.withLock { eventLog.append("b/\(channel == .system ? "s" : "m")") }
+    }
     func collectPendingFinals() -> [TranscriptUpdate] {
         let pending: TranscriptUpdate? = lock.withLock {
             let value = pendingFinal
@@ -205,7 +233,7 @@ extension SmokeTestRunner {
             }
             await expect(router.localeIdentifier == "en-US", "still transcribing in the previous language")
             await expect(restored?.fed == [7], "held audio went to the restored engine")
-            await expect(log.all == ["E1.stop", "make(pt-BR)", "make(en-US)"], "one model at a time (\(log.all))")
+            await expect(log.all == ["E1.stop", "E1.released=true", "make(pt-BR)", "make(en-US)"], "one model at a time (\(log.all))")
             router.stop()
         }
 
@@ -240,6 +268,110 @@ extension SmokeTestRunner {
             await expect(e2.fed(on: .system) == [4, 5], "only the newest 0.25 s per channel is kept (got \(e2.fed(on: .system)))")
             await expect(e2.fed(on: .microphone) == [9], "the other channel isn't affected by one channel's overflow")
             router.stop()
+        }
+
+        await suite("Meeting language: unreleased old engine blocks the new model") {
+            let log = CallLog()
+            let stuck = FakeEngine("E1", log: log, releases: false)
+            let router = RoutedTranscriber(engine: stuck, localeIdentifier: "pt-BR", enabledChannels: [.system])
+            let outcome = await router.switchEngine(to: "en-US", releaseTimeout: .milliseconds(10)) { locale, _ in
+                log.add("make(\(locale))")
+                return FakeEngine("E2", log: log)
+            }
+            if case .oldEngineNotReleased = outcome {
+                await expect(true, "switch reports the old engine wasn't released")
+            } else {
+                await expect(false, "expected oldEngineNotReleased (got \(outcome))")
+            }
+            await expect(!log.all.contains { $0.hasPrefix("make(") }, "no engine is built while the old one may be resident (\(log.all))")
+            await expect(log.all == ["E1.stop", "E1.released=false"], "only the old engine's stop ran (\(log.all))")
+            router.feed(markedBuffer(1), channel: .system)
+            await expect(stuck.fed.isEmpty, "the unreleased engine gets no more audio")
+            router.stop()
+            await expect(router.isStopped, "the caller can still stop the router cleanly")
+        }
+
+        await suite("Meeting language: held VAD boundaries replay in order") {
+            let log = CallLog()
+            let router = RoutedTranscriber(engine: FakeEngine("E1", log: log), localeIdentifier: "pt-BR", enabledChannels: [.system, .microphone])
+            var e2: FakeEngine?
+            let outcome = await router.switchEngine(to: "en-US") { _, _ in
+                router.feed(markedBuffer(1), channel: .system)
+                router.notifyVADBoundary(channel: .system)
+                router.feed(markedBuffer(2), channel: .microphone)
+                router.feed(markedBuffer(3), channel: .system)
+                router.notifyVADBoundary(channel: .microphone)
+                let engine = FakeEngine("E2", log: log)
+                e2 = engine
+                return engine
+            }
+            if case .switched = outcome {
+                await expect(true, "switch succeeded")
+            } else {
+                await expect(false, "switch should succeed (got \(outcome))")
+            }
+            await expect(e2?.events == ["a1/s", "b/s", "a2/m", "a3/s", "b/m"],
+                         "audio and boundaries reach the new engine in arrival order (got \(String(describing: e2?.events)))")
+            router.notifyVADBoundary(channel: .system)
+            await expect(e2?.events.last == "b/s", "boundaries go straight to the engine after the switch")
+            router.stop()
+        }
+
+        await suite("Meeting language: overflow drops stale held boundaries") {
+            let log = CallLog()
+            let router = RoutedTranscriber(
+                engine: FakeEngine("E1", log: log), localeIdentifier: "en-US",
+                enabledChannels: [.system], maxHeldSecondsPerChannel: 0.25
+            )
+            _ = router.beginHoldingAudio()
+            router.feed(markedBuffer(1), channel: .system)
+            router.notifyVADBoundary(channel: .system)
+            router.feed(markedBuffer(2), channel: .system)
+            router.notifyVADBoundary(channel: .system)
+            router.feed(markedBuffer(3), channel: .system)
+            router.feed(markedBuffer(4), channel: .system)   // drops 1, then 2; their boundaries go too
+            await router.retireActiveEngine(releaseTimeout: .seconds(1))
+            let e2 = FakeEngine("E2", log: log)
+            await expect(router.install(e2, localeIdentifier: "pt-BR"), "install succeeds")
+            await expect(e2.events == ["a3/s", "a4/s"], "no boundary is left ahead of the oldest kept audio (got \(e2.events))")
+            router.stop()
+        }
+
+        await suite("Meeting language: old engine's trailing words are kept") {
+            let log = CallLog()
+            let output = OutputBox()
+            let e1 = FakeEngine("E1", log: log, tailOnRelease: "last words")
+            let router = RoutedTranscriber(engine: e1, localeIdentifier: "en-US", enabledChannels: [.system])
+            let reader = Task.detached {
+                for await update in router.transcripts { output.add(update.text) }
+            }
+            let started = ContinuousClock.now
+            _ = await router.switchEngine(to: "pt-BR") { _, _ in FakeEngine("E2", log: log) }
+            let took = ContinuousClock.now - started
+            await expect(await eventually { output.all.contains("last words") }, "output emitted while the old engine released reaches the transcript")
+            await expect(took < .milliseconds(900), "the drain ends as soon as the old stream finishes, not at the grace bound (took \(took))")
+            router.stop()
+            _ = await reader.value
+        }
+
+        await suite("Meeting language: translation follows the engine") {
+            await expect(SpokenLanguage.translationNeedsRebuild(pausedForSwitch: true, translationSource: nil, engineLocale: "en-US"),
+                         "stopped for a switch → rebuild, even if the switch was skipped or refused")
+            await expect(SpokenLanguage.translationNeedsRebuild(pausedForSwitch: true, translationSource: "en-US", engineLocale: "en-US"),
+                         "stopped for a switch → rebuild even when back on the same language (EN → PT → EN)")
+            await expect(SpokenLanguage.translationNeedsRebuild(pausedForSwitch: false, translationSource: "en-US", engineLocale: "pt-BR"),
+                         "a translation built for another language is rebuilt")
+            await expect(!SpokenLanguage.translationNeedsRebuild(pausedForSwitch: false, translationSource: "en_US", engineLocale: "en-US"),
+                         "matching translation is left alone")
+            await expect(!SpokenLanguage.translationNeedsRebuild(pausedForSwitch: false, translationSource: nil, engineLocale: "pt-BR"),
+                         "no translation running and none stopped → nothing to do")
+
+            await expect(SpokenLanguage.selectorLocale(setting: "en-US", transcribing: "pt-BR", isSwitching: false) == "pt-BR",
+                         "while listening the selector shows the language being transcribed")
+            await expect(SpokenLanguage.selectorLocale(setting: "en-US", transcribing: "pt-BR", isSwitching: true) == "en-US",
+                         "during a switch it shows the pick being applied")
+            await expect(SpokenLanguage.selectorLocale(setting: "en-US", transcribing: nil, isSwitching: false) == "en-US",
+                         "when idle it shows the setting")
         }
     }
 }

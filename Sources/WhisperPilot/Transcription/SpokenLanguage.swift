@@ -50,6 +50,30 @@ enum SpokenLanguage: String, CaseIterable, Sendable {
         }
     }
 
+    /// Locale the overlay selector highlights. While listening that is the one
+    /// actually being transcribed, so a Settings change that only applies next
+    /// session doesn't light a language nobody is transcribing; during a switch
+    /// it is the pick being applied; when idle it is the setting.
+    static func selectorLocale(setting: String, transcribing: String?, isSwitching: Bool) -> String {
+        if isSwitching { return setting }
+        return transcribing ?? setting
+    }
+
+    /// After a run of live switches: whether live translation must be rebuilt
+    /// so it translates from what the engine now transcribes. True when it was
+    /// stopped for the switch (even if the switch was then skipped, refused or
+    /// rolled back), or when a running translation was built for another
+    /// locale. `translationSource` is nil when no translation is running.
+    static func translationNeedsRebuild(
+        pausedForSwitch: Bool,
+        translationSource: String?,
+        engineLocale: String
+    ) -> Bool {
+        if pausedForSwitch { return true }
+        guard let translationSource else { return false }
+        return !sameLocale(translationSource, engineLocale)
+    }
+
     /// True when two identifiers name the same locale, ignoring case and `-` vs `_`.
     static func sameLocale(_ a: String, _ b: String) -> Bool {
         normalized(a) == normalized(b)

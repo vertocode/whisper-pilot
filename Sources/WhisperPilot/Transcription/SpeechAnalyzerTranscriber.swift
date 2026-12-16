@@ -106,11 +106,28 @@ final class SpeechAnalyzerTranscriber: TranscriptionProvider, @unchecked Sendabl
     /// Stops, then waits for each analyzer to finish finalizing, so a live
     /// language switch doesn't start the next engine while this one still holds
     /// its analyzer.
-    func stopAndWaitForRelease(timeout: Duration) async {
-        let finishing = detachAndFinishPipes().compactMap(\.finishCompletion)
+    ///
+    /// If graceful finalization outlasts `timeout`, the analyzers are cancelled
+    /// (`cancelAndFinishNow`, dropping their unfinished tail) and the wait repeats
+    /// briefly. Returns false only if they still haven't finished.
+    @discardableResult
+    func stopAndWaitForRelease(timeout: Duration) async -> Bool {
+        let detached = detachAndFinishPipes()
+        var finishing = detached.compactMap(\.finishCompletion)
         if !(await EngineRelease.wait(for: finishing, timeout: timeout)) {
-            wpWarn("SpeechAnalyzer: analyzers not finalized within \(timeout); continuing")
+            wpWarn("SpeechAnalyzer: analyzers not finalized within \(timeout) — cancelling them")
+            finishing += detached.map { $0.cancelNow() }
+            guard await EngineRelease.wait(for: finishing, timeout: .seconds(3)) else {
+                wpError("SpeechAnalyzer: analyzers still not finished after cancelling")
+                return false
+            }
         }
+        // Results finalized at end of input can reach the consumers just after
+        // the analyzer finishes; give them a short, bounded moment, then end
+        // the stream so a relay reading it drains and stops instead of waiting.
+        _ = await EngineRelease.wait(for: detached.compactMap(\.consumerCompletion), timeout: .milliseconds(500))
+        continuation.finish()
+        return true
     }
 
     private func detachAndFinishPipes() -> [Pipe] {
@@ -185,6 +202,9 @@ private final class Pipe: @unchecked Sendable {
     /// Set by `finish()`; ends once the analyzer has finalized.
     private var finishTask: Task<Void, Never>?
     var finishCompletion: Task<Void, Never>? { mutex.withLock { finishTask } }
+    /// The results consumer; ends when the transcriber's results stream does.
+    private var consumerTask: Task<Void, Never>?
+    var consumerCompletion: Task<Void, Never>? { mutex.withLock { consumerTask } }
     /// Segment id for the analyzer's *current* audio range. The WWDC25 contract:
     /// volatile results for a range keep replacing each other until one last
     /// finalized result commits that range, after which the transcriber moves
@@ -360,8 +380,16 @@ private final class Pipe: @unchecked Sendable {
         mutex.withLock { finishTask = task }
     }
 
+    /// Release-timeout path: abort the analyzer instead of waiting for it to
+    /// finalize. The returned task ends once it has finished.
+    func cancelNow() -> Task<Void, Never> {
+        finish()
+        let analyzer = self.analyzer
+        return Task.detached { await analyzer.cancelAndFinishNow() }
+    }
+
     private func startConsumingResults() {
-        Task.detached { [weak self] in
+        let task = Task.detached { [weak self] in
             guard let self else { return }
             do {
                 for try await result in self.transcriber.results {
@@ -372,6 +400,7 @@ private final class Pipe: @unchecked Sendable {
                 wpError("SpeechAnalyzer.\(self.channel) results error: \(error.localizedDescription)")
             }
         }
+        mutex.withLock { consumerTask = task }
     }
 
     private func handleResult(_ result: SpeechTranscriber.Result) {

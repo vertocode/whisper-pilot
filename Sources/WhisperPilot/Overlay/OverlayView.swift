@@ -250,7 +250,11 @@ struct OverlayView: View {
             .help(playButtonHelp)
 
             SpokenLanguageToggle(
-                localeIdentifier: settings.localeIdentifier,
+                localeIdentifier: SpokenLanguage.selectorLocale(
+                    setting: settings.localeIdentifier,
+                    transcribing: state.transcribingLocaleIdentifier,
+                    isSwitching: state.isSwitchingSpokenLanguage
+                ),
                 isSwitching: state.isSwitchingSpokenLanguage,
                 select: actions.selectSpokenLanguage
             )

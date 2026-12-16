@@ -15,13 +15,17 @@ import Foundation
 /// A switch, in order (see `switchEngine`):
 /// 1. Hold: incoming audio for both channels is kept here, in order, instead of
 ///    reaching any engine (bounded per channel; the oldest is dropped past it).
+///    VAD boundaries that fall inside the hold are kept in the same queue.
 /// 2. Retire: the old engine's open lines are flushed as finals, then it is
 ///    stopped and the switch waits for it to release its model. Its relay stays
-///    live during that drain so its last words still reach the transcript; after
-///    it, a generation bump makes anything late from it be ignored.
+///    live during that drain and for a short bounded grace after it (until the
+///    old engine's stream ends) so its last words still reach the transcript;
+///    after that, a generation bump makes anything late from it be ignored.
+///    If the old engine can't confirm its model is gone, the switch stops here
+///    (`oldEngineNotReleased`) rather than load a second model.
 /// 3. Build the new engine. Only now does a new model load — two are never
 ///    resident at once.
-/// 4. Install: replay the held audio in order, then forward live again.
+/// 4. Install: replay the held audio and boundaries in order, then forward live.
 /// If the new engine can't start, the previous language's engine is rebuilt the
 /// same way so the session keeps transcribing.
 final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
@@ -34,6 +38,10 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
         case restoredPrevious(String)
         /// Neither engine could start. The router holds no engine; stop the session.
         case failed(String)
+        /// The old engine didn't confirm it let go of its model, so no new one was
+        /// loaded (that could put two models in memory). The router holds no
+        /// engine; stop the session.
+        case oldEngineNotReleased
         /// The router was stopped during the switch; everything built was released.
         case cancelled
     }
@@ -47,11 +55,27 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
     static let defaultMaxHeldSecondsPerChannel: Double = 30
     /// Longest a switch waits for the old engine to free its model.
     static let releaseTimeout: Duration = .seconds(6)
+    /// After the old engine released its model, how long its relay may keep
+    /// forwarding trailing results before it is cut off. Ends early as soon as
+    /// the old engine's stream finishes (Parakeet and SpeechAnalyzer finish it
+    /// once released), so this bound only matters for the legacy engine.
+    static let relayDrainGrace: Duration = .seconds(1)
 
-    private struct HeldBuffer {
-        let buffer: AVAudioPCMBuffer
-        let channel: AudioChannel
-        let seconds: Double
+    /// What arrives while engines swap, in arrival order.
+    enum HeldItem {
+        case audio(AVAudioPCMBuffer, AudioChannel, seconds: Double)
+        case boundary(AudioChannel)
+
+        var channel: AudioChannel {
+            switch self {
+            case .audio(_, let channel, _), .boundary(let channel): return channel
+            }
+        }
+
+        var isAudio: Bool {
+            if case .audio = self { return true }
+            return false
+        }
     }
 
     private let lock = NSLock()
@@ -64,7 +88,7 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
     private var generation = 0
     private var relayTask: Task<Void, Never>?
     private var isHolding = false
-    private var held: [HeldBuffer] = []
+    private var held: [HeldItem] = []
     private var heldSeconds: [AudioChannel: Double] = [:]
     private var droppedWhileHolding = 0
     private var stopped = false
@@ -119,7 +143,8 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
         continuation.finish()
     }
 
-    func stopAndWaitForRelease(timeout: Duration) async {
+    @discardableResult
+    func stopAndWaitForRelease(timeout: Duration) async -> Bool {
         lock.lock()
         let engine = active
         active = nil
@@ -127,7 +152,7 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
         // `stop()` below finds no engine and only tears the router down; the
         // engine itself is stopped here so its release can be awaited.
         stop()
-        await engine?.stopAndWaitForRelease(timeout: timeout)
+        return await engine?.stopAndWaitForRelease(timeout: timeout) ?? true
     }
 
     func feed(_ buffer: AVAudioPCMBuffer, channel: AudioChannel) {
@@ -145,8 +170,16 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
     }
 
     func notifyVADBoundary(channel: AudioChannel) {
-        // Advisory; during a switch there is no engine to tell.
-        let engine = lock.withLock { isHolding ? nil : active }
+        let engine: TranscriptionProvider? = lock.withLock {
+            if stopped { return nil }
+            if isHolding {
+                // Kept in order with the held audio so the new engine gets the
+                // same utterance cuts the old one would have.
+                held.append(.boundary(channel))
+                return nil
+            }
+            return active
+        }
         engine?.notifyVADBoundary(channel: channel)
     }
 
@@ -165,14 +198,22 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
     func switchEngine(
         to localeIdentifier: String,
         releaseTimeout: Duration = RoutedTranscriber.releaseTimeout,
+        relayDrainGrace: Duration = RoutedTranscriber.relayDrainGrace,
         makeEngine: (String, Set<AudioChannel>) async throws -> TranscriptionProvider
     ) async -> SwitchOutcome {
         let previousLocale = self.localeIdentifier
         guard !SpokenLanguage.sameLocale(previousLocale, localeIdentifier) else { return .unchanged }
         guard beginHoldingAudio() else { return .cancelled }
 
-        await retireActiveEngine(releaseTimeout: releaseTimeout)
+        let released = await retireActiveEngine(releaseTimeout: releaseTimeout, relayDrainGrace: relayDrainGrace)
         if isStopped { return .cancelled }
+        guard released else {
+            // Loading the next model now could leave two resident. Report it
+            // and let the caller end the session honestly; audio stays held
+            // (bounded) until it stops the router.
+            wpError("[Router] previous engine didn't release its model; not loading \(localeIdentifier)")
+            return .oldEngineNotReleased
+        }
 
         let channels = enabledChannelsValue
         let newFailure: Error
@@ -213,14 +254,20 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
         }
     }
 
-    /// Step 2: flush, stop and release the active engine.
-    func retireActiveEngine(releaseTimeout: Duration) async {
+    /// Step 2: flush, stop and release the active engine. Returns false when
+    /// the engine didn't confirm its model was released; no other model may be
+    /// loaded then.
+    @discardableResult
+    func retireActiveEngine(
+        releaseTimeout: Duration,
+        relayDrainGrace: Duration = RoutedTranscriber.relayDrainGrace
+    ) async -> Bool {
         let engine: TranscriptionProvider? = lock.withLock {
             let current = active
             active = nil
             return current
         }
-        guard let engine else { return }
+        guard let engine else { return true }
         // Open lines become finals now, while this engine's relay is still
         // current. They are also yielded directly so they land even if the relay
         // hasn't caught up; consumers key by id, so the copy merges in place.
@@ -229,7 +276,13 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
         }
         // The relay stays current through the drain, so the last words the old
         // engine decodes on teardown (Parakeet's lookahead) are kept.
-        await engine.stopAndWaitForRelease(timeout: releaseTimeout)
+        let released = await engine.stopAndWaitForRelease(timeout: releaseTimeout)
+        // Then let the relay forward what the engine emitted last. It ends by
+        // itself once the engine's stream finishes; the grace only bounds the
+        // wait for engines whose stream stays open after stopping.
+        if released, let relay = lock.withLock({ relayTask }) {
+            _ = await EngineRelease.wait(for: [relay], timeout: relayDrainGrace)
+        }
         let relay: Task<Void, Never>? = lock.withLock {
             generation += 1
             let relay = relayTask
@@ -237,6 +290,7 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
             return relay
         }
         relay?.cancel()
+        return released
     }
 
     /// Step 4: replay held audio into `engine` in arrival order, then forward
@@ -278,7 +332,12 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
             heldSeconds.removeAll()
             lock.unlock()
             for item in batch {
-                engine.feed(item.buffer, channel: item.channel)
+                switch item {
+                case .audio(let buffer, let channel, _):
+                    engine.feed(buffer, channel: channel)
+                case .boundary(let channel):
+                    engine.notifyVADBoundary(channel: channel)
+                }
             }
         }
     }
@@ -291,13 +350,23 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
     private func holdLocked(_ buffer: AVAudioPCMBuffer, channel: AudioChannel) {
         let rate = buffer.format.sampleRate
         let seconds = rate > 0 ? Double(buffer.frameLength) / rate : 0
-        held.append(HeldBuffer(buffer: buffer, channel: channel, seconds: seconds))
+        held.append(.audio(buffer, channel, seconds: seconds))
         heldSeconds[channel, default: 0] += seconds
+        var dropped = false
         while heldSeconds[channel, default: 0] > maxHeldSecondsPerChannel,
-              let oldest = held.firstIndex(where: { $0.channel == channel }) {
-            heldSeconds[channel, default: 0] -= held[oldest].seconds
+              let oldest = held.firstIndex(where: { $0.isAudio && $0.channel == channel }),
+              case .audio(_, _, let oldestSeconds) = held[oldest] {
+            heldSeconds[channel, default: 0] -= oldestSeconds
             held.remove(at: oldest)
             droppedWhileHolding += 1
+            dropped = true
+        }
+        // A boundary ahead of this channel's oldest kept audio cuts nothing the
+        // new engine will hear; dropping them keeps the queue bounded too.
+        if dropped, let firstAudio = held.firstIndex(where: { $0.isAudio && $0.channel == channel }) {
+            held = held.enumerated()
+                .filter { $0.offset >= firstAudio || $0.element.isAudio || $0.element.channel != channel }
+                .map(\.element)
         }
     }
 

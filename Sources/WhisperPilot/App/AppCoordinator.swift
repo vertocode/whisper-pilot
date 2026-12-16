@@ -56,11 +56,21 @@ final class AppCoordinator {
 
     /// The session's stable transcriber. The engine behind it can be swapped live by
     /// the overlay's PT | EN selector (see `RoutedTranscriber`).
-    private var transcriber: RoutedTranscriber?
+    private var transcriber: RoutedTranscriber? {
+        didSet { publishTranscribingLocale() }
+    }
     /// Latest language picked in the overlay that the running engine hasn't caught
     /// up with yet. Switches run one at a time; only the newest pick is applied.
     private var requestedSpokenLocale: String?
     private var languageSwitchTask: Task<Void, Never>?
+    /// True while live translation is stopped because a language switch is in
+    /// flight; the switch run rebuilds it for the engine's language when done.
+    private var translationPausedForLanguageSwitch = false
+    /// Source locale the running translation queue was built for.
+    private var translationSourceLocale: String?
+    /// Download of the English model before a live switch to it (the old engine
+    /// keeps transcribing meanwhile). Cancelled by Stop.
+    private var spokenLanguageModelDownload: Task<Void, Error>?
     /// Last locale used for each selector language, so EN → PT → EN returns to
     /// en-GB rather than en-US for someone who picked en-GB in Settings.
     private var rememberedSpokenLocales: [SpokenLanguage: String] = [:]
@@ -806,6 +816,11 @@ final class AppCoordinator {
         startResourceMonitor()
         Task { [weak self] in await self?.startTranslationIfNeeded() }
         // The PT | EN selector was clicked while starting up: apply it live now.
+        // Comparing with the setting (not only the queued pick) also covers a
+        // click that an earlier session's switch task saw and set aside.
+        if requestedSpokenLocale == nil, !SpokenLanguage.sameLocale(settings.localeIdentifier, startupLocale) {
+            requestedSpokenLocale = settings.localeIdentifier
+        }
         drainSpokenLanguageRequests()
     }
 
@@ -821,13 +836,23 @@ final class AppCoordinator {
     /// recognizer can't transcribe would be theatre.
     private func startTranslationIfNeeded() async {
         guard translationQueue == nil else { return }
+        // A language switch is swapping the engine; it rebuilds translation for
+        // the new language once it is done.
+        guard !translationPausedForLanguageSwitch else { return }
         guard settings.translationIsConfigured else { return }
         guard #available(macOS 15.0, *) else { return }
 
-        let sourceIdentifier = settings.localeIdentifier
+        // While listening, translate from what the engine actually transcribes
+        // (the overlay selector can change it mid-session).
+        let sourceIdentifier = transcriptionLocaleIdentifier
         let targetIdentifier = settings.translationTargetIdentifier
+        guard !TranslationSupport.isSameLanguage(sourceIdentifier, targetIdentifier) else { return }
         let availability = await TranslationSupport.availability(
             from: sourceIdentifier, to: targetIdentifier)
+        // A switch may have started, or another start won, while this waited.
+        guard translationQueue == nil, !translationPausedForLanguageSwitch,
+              SpokenLanguage.sameLocale(sourceIdentifier, transcriptionLocaleIdentifier)
+        else { return }
         guard availability == .installed else {
             // Never prompt for a download here. The sheet can only be raised
             // from the SwiftUI `.translationTask` path in Settings, and mid-
@@ -894,6 +919,7 @@ final class AppCoordinator {
             }
         }
         translationQueue = queue
+        translationSourceLocale = sourceIdentifier
         watchForMissingSequoiaSession()
 
         wpInfo("[Coordinator] live translation on: \(sourceIdentifier) → \(targetIdentifier)")
@@ -942,10 +968,14 @@ final class AppCoordinator {
         }
     }
 
-    private func stopTranslation() async {
+    /// `keepMissingNote`: a rebuild after a language switch keeps the "language
+    /// pack isn't installed" note's id, so restarting doesn't stack a second copy
+    /// (the target is unchanged, so the note still applies or gets removed).
+    private func stopTranslation(keepMissingNote: Bool = false) async {
         translationRetryTask?.cancel()
         translationRetryTask = nil
-        translationMissingNoteID = nil
+        if !keepMissingNote { translationMissingNoteID = nil }
+        translationSourceLocale = nil
         // Clearing the pair cancels the overlay's `.translationTask`, which
         // releases the session. Done first so nothing new can be issued against
         // a session that's going away.
@@ -1070,16 +1100,42 @@ final class AppCoordinator {
         overlayState.isSwitchingSpokenLanguage = true
         languageSwitchTask = Task { @MainActor [weak self] in
             await self?.runSpokenLanguageSwitches()
+            self?.translationPausedForLanguageSwitch = false
             self?.overlayState.isSwitchingSpokenLanguage = false
+            self?.publishTranscribingLocale()
             self?.languageSwitchTask = nil
         }
     }
 
     private func runSpokenLanguageSwitches() async {
-        while let target = requestedSpokenLocale {
-            requestedSpokenLocale = nil
-            guard isRunning, stopsInFlight == 0 else { return }
-            await switchSpokenLanguage(to: target)
+        // Bound to the session it started in: after Stop → ▶ this task may still
+        // be finishing, and a click meant for the new session must stay queued
+        // for that session's own drain rather than be consumed here.
+        let generation = sessionGeneration
+        while sessionGeneration == generation {
+            while let target = requestedSpokenLocale {
+                guard sessionGeneration == generation else { return }
+                requestedSpokenLocale = nil
+                guard isRunning, stopsInFlight == 0 else { return }
+                await switchSpokenLanguage(to: target)
+            }
+            // Once, after the last queued pick (switched, skipped or refused):
+            // make translation match what the engine now transcribes.
+            guard isRunning, sessionGeneration == generation, let router = transcriber else { return }
+            if SpokenLanguage.translationNeedsRebuild(
+                pausedForSwitch: translationPausedForLanguageSwitch,
+                translationSource: translationSourceLocale,
+                engineLocale: router.localeIdentifier
+            ) {
+                translationPausedForLanguageSwitch = false
+                await stopTranslation(keepMissingNote: true)
+                if isRunning, sessionGeneration == generation {
+                    await startTranslationIfNeeded()
+                }
+            }
+            // A pick that arrived during the rebuild is applied by this same
+            // task (the click's own drain saw it running and left it queued).
+            if requestedSpokenLocale == nil { return }
         }
     }
 
@@ -1106,25 +1162,59 @@ final class AppCoordinator {
             return
         }
 
+        // English runs on Parakeet. If its ~600 MB model isn't cached yet, fetch
+        // it first — download only, nothing is loaded — while the current engine
+        // keeps transcribing, so the switch itself is just a cache load.
+        if Self.usesParakeet(localeIdentifier: target), !ParakeetTranscriber.isModelCached() {
+            wpInfo("[Coordinator] English model not cached — downloading before switching")
+            overlayState.appendSystemNote(
+                "⬇️ Downloading the English speech model before switching. Still transcribing in \(previousName) meanwhile.",
+                category: .general
+            )
+            let download = Task<Void, Error> {
+                try await ParakeetTranscriber.downloadModelIfNeeded(statusNote: { [weak self] note in
+                    Task { @MainActor [weak self] in
+                        self?.overlayState.appendSystemNote(note, category: .general)
+                    }
+                })
+            }
+            spokenLanguageModelDownload = download
+            let result = await download.result
+            spokenLanguageModelDownload = nil
+            guard isRunning, sessionGeneration == generation else { return }
+            if case .failure(let error) = result {
+                wpWarn("[Coordinator] English model download failed: \(error.localizedDescription)")
+                revertSpokenLanguageSetting(failed: target, restoredTo: previous)
+                overlayState.appendSystemNote(
+                    "⚠️ Couldn't download the English speech model (\(error.localizedDescription)). Still transcribing in \(previousName).",
+                    category: .general
+                )
+                return
+            }
+            // Picked something else while it downloaded: that pick wins.
+            guard requestedSpokenLocale == nil else { return }
+        }
+
+        // Translation is built for one source language. Stop it now so lines in
+        // the new language never reach the old pair; the switch run rebuilds it
+        // once, after the last queued pick.
+        if !translationPausedForLanguageSwitch {
+            translationPausedForLanguageSwitch = true
+            await stopTranslation(keepMissingNote: true)
+        }
+
         wpInfo("[Coordinator] switching meeting language live: \(previous) → \(target)")
         let outcome = await router.switchEngine(to: target) { [weak self] locale, channels in
             guard let self else { throw CancellationError() }
             return try await self.makeStartedTranscriber(localeIdentifier: locale, channels: channels)
         }
+        publishTranscribingLocale()
         switch outcome {
         case .unchanged, .cancelled:
             return
         case .switched:
             wpInfo("[Coordinator] meeting language now \(target)")
             overlayState.appendSystemNote("🌐 Meeting language switched to \(targetName).", category: .general)
-            // Live translation is built for one source language. Rebuild it for
-            // the new one (it turns itself off when source == target). Rows
-            // already translated keep their translations. Skipped when another
-            // pick is queued — that switch rebuilds it.
-            guard requestedSpokenLocale == nil, isRunning, sessionGeneration == generation else { return }
-            await stopTranslation()
-            guard isRunning, sessionGeneration == generation else { return }
-            await startTranslationIfNeeded()
         case .restoredPrevious(let reason):
             revertSpokenLanguageSetting(failed: target, restoredTo: previous)
             overlayState.appendSystemNote(
@@ -1133,14 +1223,29 @@ final class AppCoordinator {
             )
         case .failed(let reason):
             // Neither language's engine would start. A session that looks live
-            // but transcribes nothing is worse than an honest stop.
-            guard isRunning, sessionGeneration == generation else { return }
+            // but transcribes nothing is worse than an honest stop. The setting
+            // goes back even if the session was stopped meanwhile, so the next
+            // ▶ doesn't fail the same way.
             revertSpokenLanguageSetting(failed: target, restoredTo: previous)
+            guard isRunning, sessionGeneration == generation else { return }
             ErrorReporter.offer(kind: "transcriber-switch", title: "Speech engine failed while switching language",
                                 detail: "Switching the meeting language failed and the previous engine could not restart: \(reason)")
             await stopListening()
             overlayState.appendSystemNote(
                 "⚠️ Transcription stopped: couldn't start speech recognition for \(targetName) or \(previousName) (\(reason)). Press ▶ to try again.",
+                category: .general
+            )
+        case .oldEngineNotReleased:
+            // The previous engine didn't confirm its model was freed (seen only
+            // under extreme load). Loading another could leave two in memory, so
+            // stop honestly instead. The setting keeps the pick: the next ▶ loads
+            // only that model.
+            guard isRunning, sessionGeneration == generation else { return }
+            ErrorReporter.offer(kind: "transcriber-switch-release", title: "Speech engine didn't release its model while switching language",
+                                detail: "Switching the meeting language to \(target) stopped: the \(previous) engine didn't release its model in time.")
+            await stopListening()
+            overlayState.appendSystemNote(
+                "⚠️ Transcription stopped: the \(previousName) speech engine didn't free its memory in time, so \(targetName) wasn't loaded on top of it. Press ▶ to continue in \(targetName).",
                 category: .general
             )
         }
@@ -1151,6 +1256,20 @@ final class AppCoordinator {
     private func revertSpokenLanguageSetting(failed target: String, restoredTo previous: String) {
         guard requestedSpokenLocale == nil, settings.localeIdentifier == target else { return }
         settings.localeIdentifier = previous
+    }
+
+    /// The locale being transcribed while listening, else the setting.
+    private var transcriptionLocaleIdentifier: String {
+        transcriber?.localeIdentifier ?? settings.localeIdentifier
+    }
+
+    /// Mirrors the engine's locale for the overlay selector. Publishes only on
+    /// change, which happens at start, stop and per switch.
+    private func publishTranscribingLocale() {
+        let locale = transcriber?.localeIdentifier
+        if overlayState.transcribingLocaleIdentifier != locale {
+            overlayState.transcribingLocaleIdentifier = locale
+        }
     }
 
     private func speechRecognitionAllowed() -> Bool {
@@ -1644,6 +1763,8 @@ final class AppCoordinator {
         // An in-flight language switch sees the router stopped below and releases
         // whatever it built; a queued one has no session left to apply to.
         requestedSpokenLocale = nil
+        // A model download for a pending switch is no longer needed now.
+        spokenLanguageModelDownload?.cancel()
         log.info("⏹ stopListening")
         // Nothing reads the transcriber's stream once the consumers are
         // cancelled, so take the line still being spoken first.

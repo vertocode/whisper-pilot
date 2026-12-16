@@ -80,17 +80,93 @@ final class ParakeetTranscriber: TranscriptionProvider, @unchecked Sendable {
         _ = detachAndFinishPipes()
     }
 
+    /// Extra wait after a release timeout, once the pumps were told to abandon
+    /// their backlog. Teardown then only decodes the lookahead already appended.
+    static let forcedReleaseTimeout: Duration = .seconds(3)
+
     /// Stops, then waits for each channel's pump to run its teardown
     /// (`manager.finish()` + `cleanup()`), which is when the ASR models are
     /// actually let go. Used by a live language switch so the next engine's model
     /// never loads while this one's is still in memory.
-    func stopAndWaitForRelease(timeout: Duration) async {
-        let pumps = detachAndFinishPipes().compactMap(\.pumpCompletion)
+    ///
+    /// A pump drains its whole input queue before teardown. Under heavy CPU load
+    /// that backlog can outlast `timeout`; the pumps are then cancelled, which
+    /// abandons the undecoded backlog (its audio is lost; the alternative is two
+    /// models resident) and goes straight to teardown, and the wait repeats.
+    /// Returns false only if even that didn't finish in time.
+    @discardableResult
+    func stopAndWaitForRelease(timeout: Duration) async -> Bool {
+        let detached = detachAndFinishPipes()
+        let pumps = detached.compactMap(\.pumpCompletion)
         if await EngineRelease.wait(for: pumps, timeout: timeout) {
             wpInfo("Parakeet: models released")
-        } else {
-            wpWarn("Parakeet: models not released within \(timeout); continuing")
+            // Every producer is done: end the stream so a relay reading it
+            // drains what is buffered and then ends instead of waiting.
+            continuation.finish()
+            return true
         }
+        wpWarn("Parakeet: models not released within \(timeout) — abandoning the undecoded backlog")
+        for pipe in detached { pipe.abandonBacklog() }
+        if await EngineRelease.wait(for: pumps, timeout: Self.forcedReleaseTimeout) {
+            wpInfo("Parakeet: models released after abandoning the backlog")
+            continuation.finish()
+            return true
+        }
+        wpError("Parakeet: models still not released after abandoning the backlog")
+        return false
+    }
+
+    // MARK: - Model cache (download without loading)
+
+    /// Where FluidAudio caches models by default — the same base
+    /// `StreamingUnifiedAsrManager.loadModels(progressHandler:)` uses when no
+    /// directory is given, which is how `Pipe.make` calls it.
+    private static var modelsBaseDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first!
+            .appendingPathComponent("FluidAudio", isDirectory: true)
+            .appendingPathComponent("Models", isDirectory: true)
+    }
+
+    /// The streaming encoder bundle for the configuration `Pipe.make` uses
+    /// (`StreamingUnifiedAsrManager()` defaults: int8 encoder, default context).
+    private static var encoderFileName: String {
+        ModelNames.ParakeetUnified.streamingEncoderFile(
+            precision: .int8, contextSuffix: UnifiedConfig().contextSuffix)
+    }
+
+    /// True when the model is in the local cache, i.e. `start` won't download.
+    /// Same file check FluidAudio's own loader makes before deciding to download.
+    static func isModelCached() -> Bool {
+        let encoder = modelsBaseDirectory
+            .appendingPathComponent(Repo.parakeetUnified.folderName, isDirectory: true)
+            .appendingPathComponent(encoderFileName)
+        return FileManager.default.fileExists(atPath: encoder.path)
+    }
+
+    /// Downloads the model into the cache if missing, without loading it — no
+    /// model becomes resident. Lets a live switch to English fetch the ~600 MB
+    /// bundle while the current engine keeps transcribing.
+    static func downloadModelIfNeeded(statusNote: @escaping @Sendable (String) -> Void) async throws {
+        guard !isModelCached() else { return }
+        wpInfo("Parakeet: model not cached — downloading without loading")
+        let milestones = ProgressMilestones()
+        try await ModelHub.download(
+            Repo.parakeetUnified,
+            to: modelsBaseDirectory,
+            additionalModelNames: [encoderFileName],
+            progressHandler: { progress in
+                let quarter = Int(progress.fractionCompleted * 4)
+                if milestones.shouldAnnounce(quarter) {
+                    let percent = Int(progress.fractionCompleted * 100)
+                    statusNote("⬇️ Downloading the high-accuracy speech model (one-time, ~600 MB) — \(percent)%")
+                }
+            }
+        )
+        guard isModelCached() else {
+            throw TranscriberError.unavailable("en (Parakeet model download incomplete)")
+        }
+        wpInfo("Parakeet: model downloaded")
     }
 
     private func detachAndFinishPipes() -> [Pipe] {
@@ -224,6 +300,15 @@ private final class Pipe: @unchecked Sendable {
         inputContinuation.finish()
     }
 
+    /// Release-timeout path: stop decoding the queued input and go straight to
+    /// teardown, which still runs `manager.finish()` (only the audio already
+    /// appended) and `cleanup()`, so the models are let go.
+    func abandonBacklog() {
+        finish()
+        let task = mutex.withLock { pumpTask }
+        task?.cancel()
+    }
+
     /// Pre-prompt synthetic flush — same contract as the Apple transcribers:
     /// emit the in-progress utterance as `isFinal=true` so final-gated consumers
     /// (AI context, transcript.md) ingest it now; the segmenter keeps the
@@ -250,6 +335,8 @@ private final class Pipe: @unchecked Sendable {
             guard let self else { return }
             var buffersFed = 0
             for await buffer in input {
+                // Cancelled by `abandonBacklog`: skip the queued audio.
+                if Task.isCancelled { break }
                 buffersFed += 1
                 if buffersFed == 1 {
                     wpInfo("Parakeet.\(channel) FIRST buffer (frames=\(buffer.frameLength))")
