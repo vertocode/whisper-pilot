@@ -194,6 +194,16 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
         lock.withLock { pendingReleases.append(task) }
     }
 
+    /// Stops an engine the router never installed (it was stopped meanwhile).
+    /// If its release isn't confirmed in time, it is tracked like a retired
+    /// engine so the coordinator's next ▶ still waits for that model to go.
+    private func releaseOrTrack(_ engine: TranscriptionProvider, timeout: Duration) async {
+        if !(await engine.stopAndWaitForRelease(timeout: timeout)),
+           let completion = engine.releaseCompletion {
+            addPendingRelease(completion)
+        }
+    }
+
     func feed(_ buffer: AVAudioPCMBuffer, channel: AudioChannel) {
         // Forwarded while holding the lock so a switch that starts between
         // "read the engine" and "feed it" can never strand a buffer in a retired
@@ -260,10 +270,17 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
             let engine = try await makeEngine(localeIdentifier, channels)
             if await install(engine, localeIdentifier: localeIdentifier) { return .switched }
             // Stopped while the model loaded: don't let it outlive the session.
-            await engine.stopAndWaitForRelease(timeout: releaseTimeout)
+            await releaseOrTrack(engine, timeout: releaseTimeout)
             return .cancelled
         } catch {
             newFailure = error
+        }
+        // The failed engine may still hold its model: track it (even if the
+        // router was stopped meanwhile, so the next ▶ waits for it), and don't
+        // rebuild the previous one on top of it.
+        if let notReleased = newFailure as? EngineNotReleasedError {
+            if let completion = notReleased.releaseCompletion { addPendingRelease(completion) }
+            return isStopped ? .cancelled : .oldEngineNotReleased
         }
         if isStopped { return .cancelled }
 
@@ -273,9 +290,12 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
             if await install(engine, localeIdentifier: previousLocale) {
                 return .restoredPrevious(newFailure.localizedDescription)
             }
-            await engine.stopAndWaitForRelease(timeout: releaseTimeout)
+            await releaseOrTrack(engine, timeout: releaseTimeout)
             return .cancelled
         } catch {
+            if let notReleased = error as? EngineNotReleasedError, let completion = notReleased.releaseCompletion {
+                addPendingRelease(completion)
+            }
             if isStopped { return .cancelled }
             wpError("[Router] could not restore \(previousLocale) either: \(error.localizedDescription)")
             return .failed(error.localizedDescription)

@@ -56,6 +56,18 @@ extension TranscriptionProvider {
     var releaseCompletion: Task<Void, Never>? { nil }
 }
 
+/// An engine that failed to start didn't confirm its model was freed, so no
+/// other engine was loaded on top of it (two models must never be resident).
+struct EngineNotReleasedError: LocalizedError {
+    /// Ends once that model is actually gone (the engine's `releaseCompletion`);
+    /// whoever catches this must keep it so the next load waits for it.
+    let releaseCompletion: Task<Void, Never>?
+
+    var errorDescription: String? {
+        "the speech engine that failed is still freeing its memory; press ▶ again in a few seconds"
+    }
+}
+
 /// Waits for engine teardown tasks with a deadline, without ever blocking past it.
 enum EngineRelease {
     /// Returns true when every task finished within `timeout`. A task that is

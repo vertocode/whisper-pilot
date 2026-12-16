@@ -1800,18 +1800,27 @@ private struct ActivityCountersReadout: View {
     @ObservedObject var counters: ActivityCounters
 
     var body: some View {
-        HStack(spacing: 0) {
-            Text(ActivityCounters.countersText(
-                audioFrames: counters.audioFrameCount,
-                transcripts: counters.transcriptCount
-            ))
-            .lineLimit(1)
-            .truncationMode(.middle)
-            // Fixed size: at narrow widths the counters give way, never the CPU value.
-            if let cpu = ActivityCounters.cpuSuffix(counters.systemCPUPercent) {
-                Text(cpu)
+        let countersText = ActivityCounters.countersText(
+            audioFrames: counters.audioFrameCount,
+            transcripts: counters.transcriptCount
+        )
+        Group {
+            if let percent = counters.systemCPUPercent, let cpu = ActivityCounters.cpuSuffix(percent) {
+                // Counters + CPU when both fit; otherwise the CPU value alone, so
+                // a narrow header drops the counters first and nothing is ever
+                // drawn past this column (over the ▶ button). The last option
+                // isn't fixed-size, so at worst it truncates instead.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 0) {
+                        Text(countersText).lineLimit(1).fixedSize()
+                        Text(cpu).lineLimit(1).fixedSize()
+                    }
+                    Text("CPU \(percent)%").lineLimit(1)
+                }
+            } else {
+                Text(countersText)
                     .lineLimit(1)
-                    .fixedSize()
+                    .truncationMode(.middle)
             }
         }
         .font(.system(size: 9))

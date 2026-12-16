@@ -70,6 +70,9 @@ final class AppCoordinator {
     /// Routers behind `engineReleaseTask`, kept so a ▶ after a release that
     /// timed out can check again whether the model has gone since.
     private var releasingTranscribers: [RoutedTranscriber] = []
+    /// Releases of engines that failed to start before any router held them
+    /// and didn't confirm their model was freed. Startup waits for these too.
+    private var unroutedEngineReleases: [Task<Void, Never>] = []
     /// True while live translation is stopped because a language switch is in
     /// flight; the switch run rebuilds it for the engine's language when done.
     private var translationPausedForLanguageSwitch = false
@@ -708,6 +711,11 @@ final class AppCoordinator {
         // A language switch from the previous session may still be releasing or
         // loading a model; let it finish so two models are never resident at once.
         if let pendingSwitch = languageSwitchTask {
+            // Not cancelled on Stop: the switch already releases what it built
+            // once it sees the router stopped, and cancelling mid-load could
+            // abandon an engine whose release then goes untracked.
+            wpInfo("[Coordinator] waiting for the previous language switch to finish")
+            overlayState.appendSystemNote("⏳ Finishing the previous language switch…", category: .general)
             await pendingSwitch.value
             guard startupGeneration == sessionGeneration else {
                 await abortStartupCapture()
@@ -737,6 +745,10 @@ final class AppCoordinator {
             let engine = try await makeStartedTranscriber(localeIdentifier: startupLocale, channels: channels)
             transcriber = RoutedTranscriber(engine: engine, localeIdentifier: startupLocale, enabledChannels: channels)
         } catch {
+            // Its model may outlive this failed start: the next ▶ waits for it.
+            if let notReleased = error as? EngineNotReleasedError, let completion = notReleased.releaseCompletion {
+                unroutedEngineReleases.append(completion)
+            }
             guard startupGeneration == sessionGeneration else {
                 await abortStartupCapture()
                 return
@@ -1822,11 +1834,30 @@ final class AppCoordinator {
     /// Waits for the engines of earlier sessions to free their models. Returns
     /// as soon as they have (immediately when nothing is pending). False if one
     /// may still be resident after the bounded wait; nothing new may load then.
+    ///
+    /// Relies on startup having awaited `languageSwitchTask` first: a switch
+    /// interrupted by Stop can register an unreleased engine on its (already
+    /// stopped) router *after* that router's own release task finished, so the
+    /// routers are re-checked even when the task reported success.
     private func awaitPreviousEngineRelease() async -> Bool {
-        guard let release = engineReleaseTask else { return true }
         let routers = releasingTranscribers
-        var released = await release.value
-        if !released {
+        let release = engineReleaseTask
+        let failedStarts = unroutedEngineReleases
+        if !failedStarts.isEmpty {
+            guard await EngineRelease.wait(for: failedStarts, timeout: Self.engineReleaseRecheck) else { return false }
+            unroutedEngineReleases.removeAll { failedStarts.contains($0) }
+        }
+        guard release != nil || !routers.isEmpty else { return true }
+        var released = await release?.value ?? true
+        if released {
+            // Free when nothing is pending: one lock read per stopped router.
+            for router in routers where router.hasUnreleasedEngines {
+                if !(await router.waitForRetiredEngines(timeout: Self.engineReleaseRecheck)) {
+                    released = false
+                    break
+                }
+            }
+        } else {
             // The bounded wait gave up (now or on an earlier ▶). The model may
             // have gone since: check each engine that didn't confirm again.
             released = true
@@ -1838,7 +1869,7 @@ final class AppCoordinator {
             }
         }
         guard released else { return false }
-        if engineReleaseTask == release { engineReleaseTask = nil }
+        if let release, engineReleaseTask == release { engineReleaseTask = nil }
         releasingTranscribers.removeAll { router in routers.contains { $0 === router } }
         return true
     }
@@ -2697,7 +2728,10 @@ final class AppCoordinator {
             } catch {
                 wpWarn("[Coordinator] Parakeet start failed (\(error.localizedDescription)); falling back to Apple speech engines")
                 parakeetFailure = error
-                parakeet.stop()
+                // A partly loaded model must be gone before a fallback loads.
+                guard await parakeet.stopAndWaitForRelease(timeout: RoutedTranscriber.releaseTimeout) else {
+                    throw EngineNotReleasedError(releaseCompletion: parakeet.releaseCompletion)
+                }
             }
         } else {
             wpInfo("[Coordinator] locale \(localeIdentifier) is not English — using Apple speech engines")
@@ -2712,7 +2746,9 @@ final class AppCoordinator {
                 return modern
             } catch {
                 wpWarn("[Coordinator] SpeechAnalyzer start failed (\(error.localizedDescription)); falling back to SFSpeechRecognizer")
-                modern.stop()
+                guard await modern.stopAndWaitForRelease(timeout: RoutedTranscriber.releaseTimeout) else {
+                    throw EngineNotReleasedError(releaseCompletion: modern.releaseCompletion)
+                }
             }
         }
         let legacy = AppleSpeechTranscriber(locale: locale)

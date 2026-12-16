@@ -28,6 +28,9 @@ private final class FakeEngine: TranscriptionProvider, @unchecked Sendable {
     private var pendingFinal: TranscriptUpdate?
     /// What a caller can still await after a release that timed out.
     let releaseCompletion: Task<Void, Never>?
+    /// Runs inside the release wait, i.e. while a switch is blocked retiring
+    /// this engine (used to land a Stop right there).
+    var duringRelease: (@Sendable () async -> Void)?
 
     init(_ name: String, log: CallLog, releases: Bool = true, tailOnRelease: String? = nil,
          releaseCompletion: Task<Void, Never>? = nil) {
@@ -58,6 +61,7 @@ private final class FakeEngine: TranscriptionProvider, @unchecked Sendable {
         if releases { continuation.finish() }
     }
     func stopAndWaitForRelease(timeout: Duration) async -> Bool {
+        if let duringRelease { await duringRelease() }
         if let tailOnRelease {
             continuation.yield(TranscriptUpdate(id: UUID(), text: tailOnRelease, isFinal: true, channel: .system, timestamp: Date()))
         }
@@ -412,6 +416,77 @@ extension SmokeTestRunner {
             let took = ContinuousClock.now - started
             await expect(late && !router.hasUnreleasedEngines, "once the model is gone the re-check says yes")
             await expect(took < .milliseconds(500), "the wait ends as soon as the release does (took \(took))")
+        }
+
+        await suite("Meeting language: Stop during a switch's retire still tracks the unreleased engine") {
+            let log = CallLog()
+            let gate = ReleaseGate()
+            let stuck = FakeEngine("E1", log: log, releases: false, releaseCompletion: gate.makeTask())
+            let router = RoutedTranscriber(engine: stuck, localeIdentifier: "pt-BR", enabledChannels: [.system])
+            let stopResult = OutputBox()
+            // Stop lands while the switch is waiting for E1: the router no
+            // longer holds an active engine, so its own release reports done.
+            stuck.duringRelease = {
+                let released = await router.stopReleasingModel(timeout: .milliseconds(20)).value
+                stopResult.add("\(released)")
+            }
+            let outcome = await router.switchEngine(to: "en-US", releaseTimeout: .milliseconds(10)) { locale, _ in
+                log.add("make(\(locale))")
+                return FakeEngine("E2", log: log)
+            }
+            if case .cancelled = outcome {
+                await expect(true, "switch reports cancelled")
+            } else {
+                await expect(false, "expected cancelled (got \(outcome))")
+            }
+            await expect(stopResult.all == ["true"], "the stop's own release task finished before the switch gave up (\(stopResult.all))")
+            await expect(router.hasUnreleasedEngines, "the engine the switch couldn't release is still tracked on the stopped router")
+            await expect(!log.all.contains { $0.hasPrefix("make(") }, "nothing was built (\(log.all))")
+            let early = await router.waitForRetiredEngines(timeout: .milliseconds(20))
+            await expect(!early, "a re-check (the coordinator's next ▶) still says no while the model is resident")
+            gate.open()
+            let late = await router.waitForRetiredEngines(timeout: .seconds(2))
+            await expect(late && !router.hasUnreleasedEngines, "once it's gone the re-check says yes")
+        }
+
+        await suite("Meeting language: Stop during a switch's load tracks the new engine if it won't release") {
+            let log = CallLog()
+            let gate = ReleaseGate()
+            let router = RoutedTranscriber(engine: FakeEngine("E1", log: log), localeIdentifier: "pt-BR", enabledChannels: [.system])
+            let outcome = await router.switchEngine(to: "en-US", releaseTimeout: .milliseconds(10)) { _, _ in
+                router.stop()
+                return FakeEngine("E2", log: log, releases: false, releaseCompletion: gate.makeTask())
+            }
+            if case .cancelled = outcome {
+                await expect(true, "switch reports cancelled")
+            } else {
+                await expect(false, "expected cancelled (got \(outcome))")
+            }
+            await expect(log.all.contains("E2.released=false"), "the never-installed engine was stopped (\(log.all))")
+            await expect(router.hasUnreleasedEngines, "its pending release is tracked for the next ▶")
+            gate.open()
+            let late = await router.waitForRetiredEngines(timeout: .seconds(2))
+            await expect(late, "the re-check clears once its model is gone")
+        }
+
+        await suite("Meeting language: a new engine that fails without releasing doesn't trigger a restore") {
+            let log = CallLog()
+            let gate = ReleaseGate()
+            let router = RoutedTranscriber(engine: FakeEngine("E1", log: log), localeIdentifier: "pt-BR", enabledChannels: [.system])
+            let outcome = await router.switchEngine(to: "en-US", releaseTimeout: .milliseconds(10)) { locale, _ in
+                log.add("make(\(locale))")
+                throw EngineNotReleasedError(releaseCompletion: gate.makeTask())
+            }
+            if case .oldEngineNotReleased = outcome {
+                await expect(true, "switch refuses rather than load the previous engine on top")
+            } else {
+                await expect(false, "expected oldEngineNotReleased (got \(outcome))")
+            }
+            await expect(log.all.filter { $0.hasPrefix("make(") } == ["make(en-US)"], "the previous language wasn't rebuilt (\(log.all))")
+            await expect(router.hasUnreleasedEngines, "the failed engine's release is tracked")
+            gate.open()
+            _ = await router.waitForRetiredEngines(timeout: .seconds(2))
+            router.stop()
         }
 
         await suite("Meeting language: long held backlog replays in order") {
