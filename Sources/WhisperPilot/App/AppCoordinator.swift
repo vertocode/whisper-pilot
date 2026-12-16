@@ -2675,6 +2675,7 @@ final class AppCoordinator {
             // the live pipeline. Now we touch the main actor at most once
             // every 2 s regardless of frame rate.
             var framesProcessed = 0
+            var vadLogSampler = EventLogSampler()
             var systemFrames = 0
             var micFrames = 0
             var lastCounterPublish: ContinuousClock.Instant = .now
@@ -2756,7 +2757,9 @@ final class AppCoordinator {
                             transcriber.feed(held, channel: endedChannel)
                         }
                     }
-                    wpInfo("VAD: \(event)")
+                    if let represented = vadLogSampler.record() {
+                        wpInfo(represented > 1 ? "VAD: \(event) (\(represented) events since last log)" : "VAD: \(event)")
+                    }
                     vadEventSink.yield(event)
                 }
             }

@@ -67,6 +67,7 @@ struct SmokeTestRunner {
         await runAIExitStateSuite()
         await runQueuedPlaySuite()
         await runActivityCountersSuite()
+        await runVADLogThrottleSuite()
 
         let snapshot = await stats.snapshot()
         let total = snapshot.passed + snapshot.failures.count
