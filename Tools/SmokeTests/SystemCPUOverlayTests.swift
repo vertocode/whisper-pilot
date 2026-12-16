@@ -95,6 +95,10 @@ extension SmokeTestRunner {
                     == "120 audio · 4 transcripts",
                 "no reading, no CPU text"
             )
+            await expect(ActivityCounters.cpuSuffix(37) == " · CPU 37%", "CPU suffix is its own (never truncated) piece")
+            await expect(ActivityCounters.cpuSuffix(nil) == nil, "no reading, no suffix")
+            await expect(ActivityCounters.countersText(audioFrames: 120, transcripts: 4) == "120 audio · 4 transcripts",
+                         "counters part alone")
 
             #if os(macOS)
             let ticks = SystemCPUTicksReader.read()

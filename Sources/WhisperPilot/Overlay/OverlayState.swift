@@ -235,9 +235,18 @@ final class ActivityCounters: ObservableObject {
     /// "120 audio · 4 transcripts" with " · CPU 37%" appended when a CPU reading
     /// exists. One line, so the CPU value takes no extra space in the header.
     nonisolated static func readoutText(audioFrames: Int, transcripts: Int, systemCPUPercent: Int?) -> String {
-        let counters = "\(audioFrames) audio · \(transcripts) transcripts"
-        guard let systemCPUPercent else { return counters }
-        return counters + " · CPU \(systemCPUPercent)%"
+        countersText(audioFrames: audioFrames, transcripts: transcripts) + (cpuSuffix(systemCPUPercent) ?? "")
+    }
+
+    /// "120 audio · 4 transcripts" — the part that may truncate when narrow.
+    nonisolated static func countersText(audioFrames: Int, transcripts: Int) -> String {
+        "\(audioFrames) audio · \(transcripts) transcripts"
+    }
+
+    /// " · CPU 37%", or nil without a reading. Drawn as its own never-truncated
+    /// text so a narrow overlay cuts the counters, not the value the user asked for.
+    nonisolated static func cpuSuffix(_ systemCPUPercent: Int?) -> String? {
+        systemCPUPercent.map { " · CPU \($0)%" }
     }
 }
 

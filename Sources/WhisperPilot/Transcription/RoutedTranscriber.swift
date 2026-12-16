@@ -22,10 +22,13 @@ import Foundation
 ///    old engine's stream ends) so its last words still reach the transcript;
 ///    after that, a generation bump makes anything late from it be ignored.
 ///    If the old engine can't confirm its model is gone, the switch stops here
-///    (`oldEngineNotReleased`) rather than load a second model.
+///    (`oldEngineNotReleased`) rather than load a second model. That engine's
+///    release stays tracked (`pendingReleases`), so stopping the router — and
+///    the coordinator's next ▶ — waits for it too (`stopReleasingModel`).
 /// 3. Build the new engine. Only now does a new model load — two are never
 ///    resident at once.
-/// 4. Install: replay the held audio and boundaries in order, then forward live.
+/// 4. Install: replay the held audio and boundaries in order (off the main
+///    thread, yielding as it goes), then forward live.
 /// If the new engine can't start, the previous language's engine is rebuilt the
 /// same way so the session keeps transcribing.
 final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
@@ -92,6 +95,10 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
     private var heldSeconds: [AudioChannel: Double] = [:]
     private var droppedWhileHolding = 0
     private var stopped = false
+    /// Engines that were retired without confirming their model was released
+    /// (`oldEngineNotReleased`, or a stop that timed out). Each task ends once
+    /// that model is actually gone; nothing new may load until they all have.
+    private var pendingReleases: [Task<Void, Never>] = []
 
     /// `engine` must already be started (the coordinator starts it so a failure
     /// surfaces before capture begins) with exactly `enabledChannels`.
@@ -145,14 +152,46 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
 
     @discardableResult
     func stopAndWaitForRelease(timeout: Duration) async -> Bool {
-        lock.lock()
-        let engine = active
-        active = nil
-        lock.unlock()
-        // `stop()` below finds no engine and only tears the router down; the
-        // engine itself is stopped here so its release can be awaited.
+        await stopReleasingModel(timeout: timeout).value
+    }
+
+    /// Stops the router now (nothing more is fed or forwarded once this
+    /// returns) and returns a task that ends when every engine this router ran
+    /// has let go of its model: the active one, plus any a refused switch left
+    /// behind. True once all are released; false if one may still be resident
+    /// after `timeout` — `waitForRetiredEngines` can check again later.
+    func stopReleasingModel(timeout: Duration) -> Task<Bool, Never> {
+        let engine: TranscriptionProvider? = lock.withLock {
+            let current = active
+            active = nil
+            return current
+        }
+        // `stop()` finds no engine and only tears the router down; the engine
+        // itself is stopped in the task so its release can be awaited.
         stop()
-        return await engine?.stopAndWaitForRelease(timeout: timeout) ?? true
+        return Task.detached { [self] in
+            if let engine, !(await engine.stopAndWaitForRelease(timeout: timeout)) {
+                if let completion = engine.releaseCompletion { self.addPendingRelease(completion) }
+                return false
+            }
+            return await self.waitForRetiredEngines(timeout: timeout)
+        }
+    }
+
+    /// Waits (at most `timeout`) for engines retired without a confirmed
+    /// release. True when none is left. Cheap when there are none.
+    func waitForRetiredEngines(timeout: Duration) async -> Bool {
+        let pending: [Task<Void, Never>] = lock.withLock { pendingReleases }
+        guard !pending.isEmpty else { return true }
+        guard await EngineRelease.wait(for: pending, timeout: timeout) else { return false }
+        lock.withLock { pendingReleases.removeAll { pending.contains($0) } }
+        return true
+    }
+
+    var hasUnreleasedEngines: Bool { lock.withLock { !pendingReleases.isEmpty } }
+
+    private func addPendingRelease(_ task: Task<Void, Never>) {
+        lock.withLock { pendingReleases.append(task) }
     }
 
     func feed(_ buffer: AVAudioPCMBuffer, channel: AudioChannel) {
@@ -219,7 +258,7 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
         let newFailure: Error
         do {
             let engine = try await makeEngine(localeIdentifier, channels)
-            if install(engine, localeIdentifier: localeIdentifier) { return .switched }
+            if await install(engine, localeIdentifier: localeIdentifier) { return .switched }
             // Stopped while the model loaded: don't let it outlive the session.
             await engine.stopAndWaitForRelease(timeout: releaseTimeout)
             return .cancelled
@@ -231,7 +270,7 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
         wpWarn("[Router] engine for \(localeIdentifier) failed to start (\(newFailure.localizedDescription)); restoring \(previousLocale)")
         do {
             let engine = try await makeEngine(previousLocale, channels)
-            if install(engine, localeIdentifier: previousLocale) {
+            if await install(engine, localeIdentifier: previousLocale) {
                 return .restoredPrevious(newFailure.localizedDescription)
             }
             await engine.stopAndWaitForRelease(timeout: releaseTimeout)
@@ -277,6 +316,11 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
         // The relay stays current through the drain, so the last words the old
         // engine decodes on teardown (Parakeet's lookahead) are kept.
         let released = await engine.stopAndWaitForRelease(timeout: releaseTimeout)
+        if !released, let completion = engine.releaseCompletion {
+            // Kept so stopping the router (and the next ▶) waits for this model
+            // to actually go before any other loads.
+            addPendingRelease(completion)
+        }
         // Then let the relay forward what the engine emitted last. It ends by
         // itself once the engine's stream finishes; the grace only bounds the
         // wait for engines whose stream stays open after stopping.
@@ -296,7 +340,11 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
     /// Step 4: replay held audio into `engine` in arrival order, then forward
     /// live. Returns false if the router was stopped; the caller then owns
     /// `engine` and must stop it.
-    func install(_ engine: TranscriptionProvider, localeIdentifier: String) -> Bool {
+    ///
+    /// Not main-actor bound, so the replay (up to 2 × 30 s of audio, each feed
+    /// possibly a format conversion) runs off the main thread, and it yields
+    /// every few items so it never hogs a thread either.
+    func install(_ engine: TranscriptionProvider, localeIdentifier: String) async -> Bool {
         let started: Bool = lock.withLock {
             guard !stopped else { return false }
             generation += 1
@@ -310,35 +358,55 @@ final class RoutedTranscriber: TranscriptionProvider, @unchecked Sendable {
         // seconds of audio are pushed in; whatever arrives meanwhile is held
         // behind the batch and goes out in the next round, keeping order.
         while true {
-            lock.lock()
-            if stopped {
-                lock.unlock()
+            switch takeHeldBatchOrGoLive(engine, localeIdentifier: localeIdentifier) {
+            case .stopped:
                 return false
+            case .live(let dropped):
+                if dropped > 0 {
+                    wpWarn("[Router] dropped \(dropped) held audio buffer(s) while switching engines (over \(Int(maxHeldSecondsPerChannel)) s per channel)")
+                }
+                return true
+            case .replay(let batch):
+                for (index, item) in batch.enumerated() {
+                    switch item {
+                    case .audio(let buffer, let channel, _):
+                        engine.feed(buffer, channel: channel)
+                    case .boundary(let channel):
+                        engine.notifyVADBoundary(channel: channel)
+                    }
+                    if index % Self.replayYieldInterval == Self.replayYieldInterval - 1 {
+                        await Task.yield()
+                    }
+                }
             }
+        }
+    }
+
+    static let replayYieldInterval = 50
+
+    private enum InstallStep {
+        case stopped
+        case live(dropped: Int)
+        case replay([HeldItem])
+    }
+
+    /// One locked step of `install`: hand out what is held, or — when nothing
+    /// is left — make `engine` active and stop holding.
+    private func takeHeldBatchOrGoLive(_ engine: TranscriptionProvider, localeIdentifier: String) -> InstallStep {
+        lock.withLock { () -> InstallStep in
+            if stopped { return .stopped }
             if held.isEmpty {
                 active = engine
                 activeLocale = localeIdentifier
                 isHolding = false
                 let dropped = droppedWhileHolding
                 droppedWhileHolding = 0
-                lock.unlock()
-                if dropped > 0 {
-                    wpWarn("[Router] dropped \(dropped) held audio buffer(s) while switching engines (over \(Int(maxHeldSecondsPerChannel)) s per channel)")
-                }
-                return true
+                return .live(dropped: dropped)
             }
             let batch = held
             held.removeAll()
             heldSeconds.removeAll()
-            lock.unlock()
-            for item in batch {
-                switch item {
-                case .audio(let buffer, let channel, _):
-                    engine.feed(buffer, channel: channel)
-                case .boundary(let channel):
-                    engine.notifyVADBoundary(channel: channel)
-                }
-            }
+            return .replay(batch)
         }
     }
 

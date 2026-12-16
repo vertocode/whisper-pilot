@@ -26,9 +26,13 @@ private final class FakeEngine: TranscriptionProvider, @unchecked Sendable {
     private var fedMarkers: [(Int, AudioChannel)] = []
     private var eventLog: [String] = []
     private var pendingFinal: TranscriptUpdate?
+    /// What a caller can still await after a release that timed out.
+    let releaseCompletion: Task<Void, Never>?
 
-    init(_ name: String, log: CallLog, releases: Bool = true, tailOnRelease: String? = nil) {
+    init(_ name: String, log: CallLog, releases: Bool = true, tailOnRelease: String? = nil,
+         releaseCompletion: Task<Void, Never>? = nil) {
         self.name = name
+        self.releaseCompletion = releaseCompletion
         self.log = log
         self.releases = releases
         self.tailOnRelease = tailOnRelease
@@ -80,6 +84,19 @@ private final class FakeEngine: TranscriptionProvider, @unchecked Sendable {
         guard let pending else { return [] }
         continuation.yield(pending)
         return [pending]
+    }
+}
+
+/// Stands in for a model that is freed later than the release wait allowed.
+private final class ReleaseGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var opened = false
+    func open() { lock.withLock { opened = true } }
+    var isOpen: Bool { lock.withLock { opened } }
+    func makeTask() -> Task<Void, Never> {
+        Task.detached { [self] in
+            while !self.isOpen { try? await Task.sleep(for: .milliseconds(5)) }
+        }
     }
 }
 
@@ -264,7 +281,8 @@ extension SmokeTestRunner {
             router.feed(markedBuffer(9), channel: .microphone)
             await router.retireActiveEngine(releaseTimeout: .seconds(1))
             let e2 = FakeEngine("E2", log: log)
-            await expect(router.install(e2, localeIdentifier: "pt-BR"), "install succeeds")
+            let installed = await router.install(e2, localeIdentifier: "pt-BR")
+            await expect(installed, "install succeeds")
             await expect(e2.fed(on: .system) == [4, 5], "only the newest 0.25 s per channel is kept (got \(e2.fed(on: .system)))")
             await expect(e2.fed(on: .microphone) == [9], "the other channel isn't affected by one channel's overflow")
             router.stop()
@@ -332,7 +350,8 @@ extension SmokeTestRunner {
             router.feed(markedBuffer(4), channel: .system)   // drops 1, then 2; their boundaries go too
             await router.retireActiveEngine(releaseTimeout: .seconds(1))
             let e2 = FakeEngine("E2", log: log)
-            await expect(router.install(e2, localeIdentifier: "pt-BR"), "install succeeds")
+            let installed = await router.install(e2, localeIdentifier: "pt-BR")
+            await expect(installed, "install succeeds")
             await expect(e2.events == ["a3/s", "a4/s"], "no boundary is left ahead of the oldest kept audio (got \(e2.events))")
             router.stop()
         }
@@ -352,6 +371,63 @@ extension SmokeTestRunner {
             await expect(took < .milliseconds(900), "the drain ends as soon as the old stream finishes, not at the grace bound (took \(took))")
             router.stop()
             _ = await reader.value
+        }
+
+        await suite("Meeting language: stop tracks the engine's release for the next start") {
+            let log = CallLog()
+            let e1 = FakeEngine("E1", log: log)
+            let router = RoutedTranscriber(engine: e1, localeIdentifier: "en-US", enabledChannels: [.system])
+            let release = router.stopReleasingModel(timeout: .seconds(1))
+            await expect(router.isStopped, "the router stops right away, before the release finishes")
+            router.feed(markedBuffer(1), channel: .system)
+            await expect(e1.fed.isEmpty, "nothing is fed once stop returns")
+            let released = await release.value
+            await expect(released, "a normal stop reports the model released")
+            await expect(log.all == ["E1.stop", "E1.released=true"], "the engine was stopped through the release wait (\(log.all))")
+            let again = await router.waitForRetiredEngines(timeout: .milliseconds(10))
+            await expect(again && !router.hasUnreleasedEngines, "nothing left to wait for")
+        }
+
+        await suite("Meeting language: an engine left unreleased by a switch blocks until it's gone") {
+            let log = CallLog()
+            let gate = ReleaseGate()
+            let stuck = FakeEngine("E1", log: log, releases: false, releaseCompletion: gate.makeTask())
+            let router = RoutedTranscriber(engine: stuck, localeIdentifier: "pt-BR", enabledChannels: [.system])
+            let outcome = await router.switchEngine(to: "en-US", releaseTimeout: .milliseconds(10)) { _, _ in
+                FakeEngine("E2", log: log)
+            }
+            if case .oldEngineNotReleased = outcome {
+                await expect(true, "switch refused")
+            } else {
+                await expect(false, "expected oldEngineNotReleased (got \(outcome))")
+            }
+            await expect(router.hasUnreleasedEngines, "the router keeps the unreleased engine's release")
+            let stopped = await router.stopReleasingModel(timeout: .milliseconds(20)).value
+            await expect(!stopped, "stopping reports the old model may still be resident")
+            let early = await router.waitForRetiredEngines(timeout: .milliseconds(20))
+            await expect(!early, "a re-check before the model is gone still says no")
+            gate.open()
+            let started = ContinuousClock.now
+            let late = await router.waitForRetiredEngines(timeout: .seconds(2))
+            let took = ContinuousClock.now - started
+            await expect(late && !router.hasUnreleasedEngines, "once the model is gone the re-check says yes")
+            await expect(took < .milliseconds(500), "the wait ends as soon as the release does (took \(took))")
+        }
+
+        await suite("Meeting language: long held backlog replays in order") {
+            let log = CallLog()
+            let router = RoutedTranscriber(engine: FakeEngine("E1", log: log), localeIdentifier: "en-US", enabledChannels: [.system])
+            _ = router.beginHoldingAudio()
+            let count = RoutedTranscriber.replayYieldInterval * 3 + 7
+            for marker in 1...count { router.feed(markedBuffer(marker), channel: .system) }
+            await router.retireActiveEngine(releaseTimeout: .seconds(1))
+            let e2 = FakeEngine("E2", log: log)
+            let installed = await router.install(e2, localeIdentifier: "pt-BR")
+            await expect(installed, "install succeeds")
+            await expect(e2.fed == Array(1...count), "every held buffer is replayed in order across yields")
+            router.feed(markedBuffer(count + 1), channel: .system)
+            await expect(e2.fed.last == count + 1, "live forwarding resumes after the replay")
+            router.stop()
         }
 
         await suite("Meeting language: translation follows the engine") {

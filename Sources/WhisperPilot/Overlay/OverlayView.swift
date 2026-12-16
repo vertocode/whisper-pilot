@@ -230,6 +230,9 @@ struct OverlayView: View {
                     }
                 }
             }
+            // Gets the width before the spacer does, so the status and the
+            // counters/CPU line aren't the first things squeezed when narrow.
+            .layoutPriority(1)
 
             Spacer(minLength: WP.Space.sm)
 
@@ -1797,15 +1800,23 @@ private struct ActivityCountersReadout: View {
     @ObservedObject var counters: ActivityCounters
 
     var body: some View {
-        Text(ActivityCounters.readoutText(
-            audioFrames: counters.audioFrameCount,
-            transcripts: counters.transcriptCount,
-            systemCPUPercent: counters.systemCPUPercent
-        ))
+        HStack(spacing: 0) {
+            Text(ActivityCounters.countersText(
+                audioFrames: counters.audioFrameCount,
+                transcripts: counters.transcriptCount
+            ))
+            .lineLimit(1)
+            .truncationMode(.middle)
+            // Fixed size: at narrow widths the counters give way, never the CPU value.
+            if let cpu = ActivityCounters.cpuSuffix(counters.systemCPUPercent) {
+                Text(cpu)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+        }
         .font(.system(size: 9))
         .foregroundStyle(.tertiary)
         .monospacedDigit()
-        .lineLimit(1)
         .help(counters.systemCPUPercent == nil
               ? "Audio buffers received and transcript updates this session."
               : "Audio buffers received and transcript updates this session. CPU is the whole Mac's usage across all cores (every app, like Activity Monitor), not just Whisper Pilot.")

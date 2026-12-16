@@ -40,6 +40,10 @@ protocol TranscriptionProvider: AnyObject, Sendable {
     /// default: just `stop()`, which releases immediately.
     @discardableResult
     func stopAndWaitForRelease(timeout: Duration) async -> Bool
+    /// After a stop: a task that ends once the model is actually released, for
+    /// a caller that has to keep waiting after `stopAndWaitForRelease` gave up
+    /// (returned false). Nil when nothing is left to wait for.
+    var releaseCompletion: Task<Void, Never>? { get }
 }
 
 extension TranscriptionProvider {
@@ -48,6 +52,8 @@ extension TranscriptionProvider {
         stop()
         return true
     }
+
+    var releaseCompletion: Task<Void, Never>? { nil }
 }
 
 /// Waits for engine teardown tasks with a deadline, without ever blocking past it.

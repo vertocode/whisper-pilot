@@ -59,7 +59,9 @@ The **PT \| EN** control next to ▶ picks the language spoken in the meeting. I
 - **Not listening:** only the setting changes; the next ▶ starts in that language.
 - **Listening:** the switch happens live. Audio capture keeps running and the transcript, chat, session and mute states are untouched. Audio arriving during the swap is held (up to 30 s per channel) and replayed into the new engine, the old engine's model is released before the new one loads (never two at once), and live translation restarts with the new source language. A note confirms the switch. While listening, the highlighted half shows the language actually being transcribed.
 - **First switch to English:** if the English model isn't downloaded yet, it is downloaded first (progress notes in the overlay) while transcription continues in the current language; the switch happens once it is cached. If the download fails, the switch is cancelled and the setting reverted.
-- **Very rare:** if the old engine can't free its model within a few seconds (extreme CPU load), the new one is not loaded on top of it; transcription stops with a note, and ▶ resumes in the picked language.
+- **First switch to Portuguese:** if Apple's on-device Portuguese model isn't installed yet, it is downloaded first while transcription continues in the current language.
+- **Very rare:** if the old engine can't free its model within a few seconds (extreme CPU load), the new one is not loaded on top of it; transcription stops with a note, and ▶ resumes in the picked language once that model is gone (▶ waits for it; if it still hasn't gone, a note asks you to try again in a few seconds). The same wait applies to any ▶ right after ⏹.
+- Apple's speech model is kept in memory only while transcribing, so it is freed on ⏹ or on a switch to English (it reloads on the next ▶, about a second or two).
 - Portuguese uses Apple's speech engines, which need the Speech Recognition permission. Without it the switch is refused with a note and transcription continues in the previous language. If the new engine fails to start, the previous language's engine is restored and the setting reverted.
 
 ## Resetting everything

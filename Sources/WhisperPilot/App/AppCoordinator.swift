@@ -63,6 +63,13 @@ final class AppCoordinator {
     /// up with yet. Switches run one at a time; only the newest pick is applied.
     private var requestedSpokenLocale: String?
     private var languageSwitchTask: Task<Void, Never>?
+    /// Release of the engines of a session that was stopped (or a startup that
+    /// was abandoned). The next ▶ waits on it, so a new model never loads while
+    /// the previous one is still resident. Usually done within milliseconds.
+    private var engineReleaseTask: Task<Bool, Never>?
+    /// Routers behind `engineReleaseTask`, kept so a ▶ after a release that
+    /// timed out can check again whether the model has gone since.
+    private var releasingTranscribers: [RoutedTranscriber] = []
     /// True while live translation is stopped because a language switch is in
     /// flight; the switch run rebuilds it for the engine's language when done.
     private var translationPausedForLanguageSwitch = false
@@ -117,6 +124,8 @@ final class AppCoordinator {
     private var translationQueue: TranslationQueue?
     /// Re-checks a language pack that macOS reported as missing at start.
     private var translationRetryTask: Task<Void, Never>?
+    /// Identifies the newest retry, so an older one finishing never clears it.
+    private var translationRetryToken = 0
     private var transcriptPublishThrottle = TrailingPublishThrottle(interval: .milliseconds(250))
     private var translationPublishTask: Task<Void, Never>?
     private var translationMissingNoteID: UUID?
@@ -705,6 +714,23 @@ final class AppCoordinator {
                 return
             }
         }
+        // Same for the engine of the session just stopped: its model goes first.
+        let previousEngineReleased = await awaitPreviousEngineRelease()
+        guard startupGeneration == sessionGeneration else {
+            await abortStartupCapture()
+            return
+        }
+        guard previousEngineReleased else {
+            wpError("[Coordinator] previous speech engine still holds its model — not loading another")
+            overlayState.status = .error("Previous speech engine still shutting down")
+            dismissStartupNotes()
+            overlayState.appendSystemNote(
+                "⚠️ The previous speech engine is still freeing its memory, so a second one wasn't loaded on top of it. Press ▶ again in a few seconds.",
+                category: .general
+            )
+            await abortStartupCapture()
+            return
+        }
         let channels = transcriptionChannels()
         let transcriber: RoutedTranscriber
         do {
@@ -724,7 +750,7 @@ final class AppCoordinator {
             return
         }
         guard startupGeneration == sessionGeneration else {
-            transcriber.stop()
+            releaseTranscriber(transcriber)
             await abortStartupCapture()
             return
         }
@@ -755,7 +781,7 @@ final class AppCoordinator {
             if processTapFrames == nil {
                 try await systemCapture.start()
                 guard startupGeneration == sessionGeneration else {
-                    transcriber.stop()
+                    releaseTranscriber(transcriber)
                     self.transcriber = nil
                     await abortStartupCapture()
                     return
@@ -766,7 +792,7 @@ final class AppCoordinator {
                 micCapture.preferredDeviceUID = settings.microphoneDeviceUID
                 try await micCapture.start()
                 guard startupGeneration == sessionGeneration else {
-                    transcriber.stop()
+                    releaseTranscriber(transcriber)
                     self.transcriber = nil
                     await abortStartupCapture()
                     return
@@ -777,7 +803,7 @@ final class AppCoordinator {
             }
         } catch {
             guard startupGeneration == sessionGeneration else {
-                transcriber.stop()
+                releaseTranscriber(transcriber)
                 self.transcriber = nil
                 await abortStartupCapture()
                 return
@@ -787,7 +813,7 @@ final class AppCoordinator {
                                 detail: "The audio pipeline could not start: \(error.localizedDescription)")
             overlayState.status = .error(error.localizedDescription)
             dismissStartupNotes()
-            self.transcriber?.stop()
+            if let router = self.transcriber { releaseTranscriber(router) }
             self.transcriber = nil
             await abortStartupCapture()
             return
@@ -953,6 +979,8 @@ final class AppCoordinator {
     /// translation starts as soon as the pack shows up.
     private func retryTranslationWhenInstalled(from source: String, to target: String) {
         guard translationRetryTask == nil else { return }
+        translationRetryToken &+= 1
+        let token = translationRetryToken
         translationRetryTask = Task { [weak self] in
             let installed = await TranslationSupport.waitUntilInstalled(
                 interval: .seconds(5),
@@ -963,7 +991,10 @@ final class AppCoordinator {
                 check: { await TranslationSupport.availability(from: source, to: target) }
             )
             guard let self else { return }
-            self.translationRetryTask = nil
+            // Clear only our own slot: a stop/rebuild may have replaced it with
+            // a newer retry, which must stay cancellable.
+            if self.translationRetryToken == token { self.translationRetryTask = nil }
+            guard !Task.isCancelled else { return }
             if installed { await self.startTranslationIfNeeded() }
         }
     }
@@ -1193,6 +1224,35 @@ final class AppCoordinator {
             }
             // Picked something else while it downloaded: that pick wins.
             guard requestedSpokenLocale == nil else { return }
+        }
+
+        // Same for Apple's engine: if the target locale's on-device model isn't
+        // installed, fetch it now while the current engine keeps transcribing,
+        // rather than during the switch while audio is being held. Best effort:
+        // if this fails, the switch itself reports it and restores the language.
+        if !Self.usesParakeet(localeIdentifier: target) {
+            if #available(macOS 26.0, *) {
+                let locale = Locale(identifier: target)
+                if await SpeechAnalyzerTranscriber.needsAssetInstall(for: locale) {
+                    guard isRunning, sessionGeneration == generation else { return }
+                    wpInfo("[Coordinator] \(target) speech model not installed — installing before switching")
+                    overlayState.appendSystemNote(
+                        "⬇️ Downloading the \(targetName) speech model before switching. Still transcribing in \(previousName) meanwhile.",
+                        category: .general
+                    )
+                    let download = Task<Void, Error> {
+                        try await SpeechAnalyzerTranscriber.installAssetsIfNeeded(for: locale)
+                    }
+                    spokenLanguageModelDownload = download
+                    let result = await download.result
+                    spokenLanguageModelDownload = nil
+                    guard isRunning, sessionGeneration == generation else { return }
+                    if case .failure(let error) = result {
+                        wpWarn("[Coordinator] \(target) speech model install failed (\(error.localizedDescription)); trying the switch anyway")
+                    }
+                    guard requestedSpokenLocale == nil else { return }
+                }
+            }
         }
 
         // Translation is built for one source language. Stop it now so lines in
@@ -1746,6 +1806,45 @@ final class AppCoordinator {
         await micCapture.stop()
     }
 
+    /// Stops `router` right away (no more audio in, no more updates out) and
+    /// tracks its engines' release for the next startup to wait on.
+    private func releaseTranscriber(_ router: RoutedTranscriber) {
+        let release = router.stopReleasingModel(timeout: RoutedTranscriber.releaseTimeout)
+        let earlier = engineReleaseTask
+        releasingTranscribers.append(router)
+        engineReleaseTask = Task {
+            let released = await release.value
+            let earlierReleased = await earlier?.value ?? true
+            return released && earlierReleased
+        }
+    }
+
+    /// Waits for the engines of earlier sessions to free their models. Returns
+    /// as soon as they have (immediately when nothing is pending). False if one
+    /// may still be resident after the bounded wait; nothing new may load then.
+    private func awaitPreviousEngineRelease() async -> Bool {
+        guard let release = engineReleaseTask else { return true }
+        let routers = releasingTranscribers
+        var released = await release.value
+        if !released {
+            // The bounded wait gave up (now or on an earlier ▶). The model may
+            // have gone since: check each engine that didn't confirm again.
+            released = true
+            for router in routers {
+                if !(await router.waitForRetiredEngines(timeout: Self.engineReleaseRecheck)) {
+                    released = false
+                    break
+                }
+            }
+        }
+        guard released else { return false }
+        if engineReleaseTask == release { engineReleaseTask = nil }
+        releasingTranscribers.removeAll { router in routers.contains { $0 === router } }
+        return true
+    }
+
+    private static let engineReleaseRecheck: Duration = .seconds(2)
+
     /// `endsSession` is false for automatic restarts, which are not the user finishing a session.
     func stopListening(endsSession: Bool = true) async {
         queuedPlay.clear()
@@ -1799,7 +1898,9 @@ final class AppCoordinator {
             await systemCapture.stop()
         }
         await micCapture.stop()
-        transcriber?.stop()
+        // Capture is stopped; the engine stops now and lets go of its model in
+        // the background. The next ▶ waits for that (see `startListening`).
+        if let router = transcriber { releaseTranscriber(router) }
         transcriber = nil
         // aiProvider stays alive across stop/start so the composer keeps working.
 

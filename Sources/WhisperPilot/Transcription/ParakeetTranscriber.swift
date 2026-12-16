@@ -32,6 +32,8 @@ final class ParakeetTranscriber: TranscriptionProvider, @unchecked Sendable {
     private let mutex = NSLock()
     private var pipes: [AudioChannel: Pipe] = [:]
     private var isStopped = false
+    /// Pumps of pipes already stopped; each holds its models until it ends.
+    private var retiredPumps: [Task<Void, Never>] = []
 
     init(statusNote: @escaping @Sendable (String) -> Void = { _ in }) {
         self.statusNote = statusNote
@@ -176,8 +178,17 @@ final class ParakeetTranscriber: TranscriptionProvider, @unchecked Sendable {
         pipes.removeAll()
         mutex.unlock()
         for pipe in current { pipe.finish() }
+        let pumps = current.compactMap(\.pumpCompletion)
+        mutex.withLock { retiredPumps += pumps }
         wpInfo("Parakeet: stopped")
         return current
+    }
+
+    /// Ends once every stopped pipe's pump has run its teardown (models freed).
+    var releaseCompletion: Task<Void, Never>? {
+        let pumps = mutex.withLock { retiredPumps }
+        guard !pumps.isEmpty else { return nil }
+        return Task.detached { for pump in pumps { await pump.value } }
     }
 
     func feed(_ buffer: AVAudioPCMBuffer, channel: AudioChannel) {

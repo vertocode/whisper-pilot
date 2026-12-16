@@ -23,6 +23,8 @@ final class SpeechAnalyzerTranscriber: TranscriptionProvider, @unchecked Sendabl
     private let mutex = NSLock()
     private var pipes: [AudioChannel: Pipe] = [:]
     private var isStopped = false
+    /// Finalize/cancel tasks of stopped pipes; the analyzers are done once all end.
+    private var retiredFinishing: [Task<Void, Never>] = []
 
     init(locale: Locale) {
         self.locale = locale
@@ -116,7 +118,9 @@ final class SpeechAnalyzerTranscriber: TranscriptionProvider, @unchecked Sendabl
         var finishing = detached.compactMap(\.finishCompletion)
         if !(await EngineRelease.wait(for: finishing, timeout: timeout)) {
             wpWarn("SpeechAnalyzer: analyzers not finalized within \(timeout) — cancelling them")
-            finishing += detached.map { $0.cancelNow() }
+            let cancelling = detached.map { $0.cancelNow() }
+            finishing += cancelling
+            mutex.withLock { retiredFinishing += cancelling }
             guard await EngineRelease.wait(for: finishing, timeout: .seconds(3)) else {
                 wpError("SpeechAnalyzer: analyzers still not finished after cancelling")
                 return false
@@ -137,8 +141,17 @@ final class SpeechAnalyzerTranscriber: TranscriptionProvider, @unchecked Sendabl
         pipes.removeAll()
         mutex.unlock()
         for pipe in current { pipe.finish() }
+        let finishing = current.compactMap(\.finishCompletion)
+        mutex.withLock { retiredFinishing += finishing }
         wpInfo("SpeechAnalyzer: stopped")
         return current
+    }
+
+    /// Ends once every stopped pipe's analyzer has finished.
+    var releaseCompletion: Task<Void, Never>? {
+        let finishing = mutex.withLock { retiredFinishing }
+        guard !finishing.isEmpty else { return nil }
+        return Task.detached { for task in finishing { await task.value } }
     }
 
     func feed(_ buffer: AVAudioPCMBuffer, channel: AudioChannel) {
@@ -176,6 +189,30 @@ final class SpeechAnalyzerTranscriber: TranscriptionProvider, @unchecked Sendabl
         // the channel pipes — each keeps a live analyzer + open input stream.
         for pipe in pipes.values { pipe.finish() }
         continuation.finish()
+    }
+
+    /// True when the on-device model for `locale` must be downloaded before an
+    /// engine for it can start. Only checks; loads nothing.
+    static func needsAssetInstall(for locale: Locale) async -> Bool {
+        guard SpeechTranscriber.isAvailable,
+              let resolved = await SpeechTranscriber.supportedLocale(equivalentTo: locale) else { return false }
+        let module = SpeechTranscriber(locale: resolved, preset: .progressiveTranscription)
+        switch await AssetInventory.status(forModules: [module]) {
+        case .supported, .downloading: return true
+        default: return false
+        }
+    }
+
+    /// Downloads and installs the on-device model for `locale` if needed —
+    /// files on disk only, no model is loaded — so a live language switch can
+    /// fetch it while the current engine keeps transcribing.
+    static func installAssetsIfNeeded(for locale: Locale) async throws {
+        guard let resolved = await SpeechTranscriber.supportedLocale(equivalentTo: locale) else { return }
+        let module = SpeechTranscriber(locale: resolved, preset: .progressiveTranscription)
+        if let request = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
+            try await request.downloadAndInstall()
+            wpInfo("SpeechAnalyzer: on-device model for \(resolved.identifier) installed ahead of a switch")
+        }
     }
 
     /// Never asks macOS: Speech Recognition is requested once, in onboarding.
@@ -260,10 +297,14 @@ private final class Pipe: @unchecked Sendable {
             wpWarn("SpeechAnalyzer.\(channel): unknown asset status \(assetStatus) — proceeding optimistically")
         }
 
-        // Sharing the model across both pipes in this process avoids loading it twice
-        // (~hundreds of MB depending on locale). Each analyzer is still its own actor
-        // with its own state, just backed by the same retained model.
-        let options = SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .processLifetime)
+        // `.whileInUse`, not `.processLifetime`: the model must go once this
+        // engine stops. The overlay's PT | EN selector swaps engines live, and a
+        // process-lifetime model would stay resident next to Parakeet (or another
+        // locale's model) for the rest of the app's life — Apple has no call to
+        // unload a retained model, so the only safe choice is not to retain it.
+        // Cost: the model reloads on each ▶ (about a second or two from disk).
+        // Both pipes are in use together, so they still share one loaded model.
+        let options = SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .whileInUse)
         let analyzer = SpeechAnalyzer(modules: [transcriber], options: options)
 
         let canonical = CanonicalAudioFormat.make()
